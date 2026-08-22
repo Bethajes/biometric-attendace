@@ -28,7 +28,10 @@
     <div class="panel">
         <div class="panel-header">
             <h2>Devices</h2>
-            <a class="button subtle" href="{% url 'device_list' %}">View all</a>
+            <div style="display:flex;gap:8px;">
+                <a class="button subtle" href="{% url 'cloud_device_list' %}">Cloud Devices</a>
+                <a class="button subtle" href="{% url 'device_list' %}">View all</a>
+            </div>
         </div>
         <div class="table-wrap">
             <table>

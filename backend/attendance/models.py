@@ -418,6 +418,52 @@ class AttendanceLog(models.Model):
         return f"{self.employee.first_name} - {self.get_event_type_display()} at {self.timestamp.strftime('%H:%M')}"
 
 
+class BiometricScanEvent(models.Model):
+    """Immutable raw biometric scanner event used as the HR audit trail."""
+
+    class EventType(models.TextChoices):
+        CHECK_IN = 'CHECK_IN', 'Check In'
+        CHECK_OUT = 'CHECK_OUT', 'Check Out'
+        DUPLICATE = 'DUPLICATE', 'Duplicate / Cooldown'
+        UNKNOWN = 'UNKNOWN', 'Unknown Fingerprint'
+        ERROR = 'ERROR', 'Error'
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='biometric_scan_events',
+    )
+    device = models.ForeignKey(
+        'BiometricDevice', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='biometric_scan_events',
+    )
+    fingerprint_id = models.PositiveIntegerField()
+    timestamp = models.DateTimeField(db_index=True)
+    event_type = models.CharField(max_length=20, choices=EventType.choices, default=EventType.UNKNOWN, db_index=True)
+    processed = models.BooleanField(default=False, db_index=True)
+    attendance_log = models.ForeignKey(
+        'AttendanceLog', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='raw_scan_events',
+    )
+    payload = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-timestamp', '-created_at']
+        indexes = [
+            models.Index(fields=['fingerprint_id', 'timestamp']),
+            models.Index(fields=['employee', 'timestamp']),
+            models.Index(fields=['device', 'timestamp']),
+            models.Index(fields=['processed', 'created_at']),
+        ]
+        verbose_name = 'Biometric Scan Event'
+        verbose_name_plural = 'Biometric Scan Events'
+
+    def __str__(self):
+        who = self.employee.full_name if self.employee else f'fingerprint {self.fingerprint_id}'
+        return f'{who} - {self.event_type} at {self.timestamp:%Y-%m-%d %H:%M:%S}'
+
+
 class AttendanceRecord(models.Model):
     class Status(models.TextChoices):
         PRESENT = 'PRESENT', 'Present'
@@ -690,12 +736,17 @@ class BiometricDevice(models.Model):
         OFFLINE = 'OFFLINE', 'Offline'
 
     class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Pending'
         ONLINE = 'ONLINE', 'Online'
         OFFLINE = 'OFFLINE', 'Offline'
         BUSY = 'BUSY', 'Busy'
         ERROR = 'ERROR', 'Error'
+        DISABLED = 'DISABLED', 'Disabled'
 
     class DeviceType(models.TextChoices):
+        ARDUINO_FINGERPRINT = 'ARDUINO_FINGERPRINT', 'Arduino Fingerprint Scanner'
+        ESP32_FINGERPRINT = 'ESP32_FINGERPRINT', 'ESP32 Fingerprint Scanner'
+        FACE_RECOGNITION = 'FACE_RECOGNITION', 'Face Recognition'
         ENTRY_GATE = 'ENTRY_GATE', 'Entry Gate'
         EXIT_GATE = 'EXIT_GATE', 'Exit Gate'
         RECEPTION = 'RECEPTION', 'Reception'
@@ -706,9 +757,15 @@ class BiometricDevice(models.Model):
         SERVER_ROOM = 'SERVER_ROOM', 'Server Room'
         OTHER = 'OTHER', 'Other'
 
+    organization = models.ForeignKey(
+        'organizations.Company', on_delete=models.CASCADE,
+        null=True, blank=True, related_name='devices',
+        help_text='Organization this device belongs to.',
+    )
     device_id = models.CharField(max_length=80, unique=True)
     name = models.CharField(max_length=120)
-    device_type = models.CharField(max_length=20, choices=DeviceType.choices, default=DeviceType.OFFICE)
+    location = models.CharField(max_length=200, blank=True)
+    device_type = models.CharField(max_length=28, choices=DeviceType.choices, default=DeviceType.ARDUINO_FINGERPRINT)
     serial_port = models.CharField(max_length=120, default='/dev/ttyUSB0')
     baudrate = models.PositiveIntegerField(default=9600)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
@@ -718,14 +775,21 @@ class BiometricDevice(models.Model):
     floor_number = models.IntegerField(null=True, blank=True)
     assigned_branch = models.CharField(max_length=150, blank=True)
     mode = models.CharField(max_length=24, choices=Mode.choices, default=Mode.ATTENDANCE)
-    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OFFLINE)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     firmware_version = models.CharField(max_length=80, blank=True)
+    client_version = models.CharField(max_length=80, blank=True)
     template_count = models.PositiveIntegerField(default=0)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True)
     health_check_interval = models.PositiveIntegerField(default=60)
     last_health_check = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
+
+    pairing_code = models.CharField(max_length=20, blank=True, db_index=True)
+    pairing_code_expires_at = models.DateTimeField(null=True, blank=True)
+    pairing_code_used = models.BooleanField(default=False)
+    api_key = models.CharField(max_length=255, blank=True, unique=True, null=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -742,6 +806,35 @@ class BiometricDevice(models.Model):
         if not self.last_seen_at:
             return False
         return (timezone.now() - self.last_seen_at).total_seconds() < self.health_check_interval * 3
+
+    @property
+    def cloud_device_status(self):
+        """Derive cloud connection status from last_seen_at and heartbeat interval."""
+        if self.status == self.Status.DISABLED:
+            return 'DISABLED'
+        if self.status == self.Status.PENDING:
+            return 'PENDING'
+        if not self.last_seen_at:
+            return 'OFFLINE'
+        timeout = self.health_check_interval * 3
+        if (timezone.now() - self.last_seen_at).total_seconds() < timeout:
+            return 'ONLINE'
+        return 'OFFLINE'
+
+    @staticmethod
+    def generate_pairing_code():
+        import secrets
+        import string
+        alphabet = string.ascii_uppercase + string.digits
+        parts = []
+        for length in [4, 4, 4]:
+            parts.append(''.join(secrets.choice(alphabet) for _ in range(length)))
+        return f"PAIR-{'-'.join(parts)}"
+
+    @staticmethod
+    def generate_api_key():
+        import secrets
+        return f"sa_{secrets.token_hex(32)}"
 
 
 class DeviceCommand(models.Model):

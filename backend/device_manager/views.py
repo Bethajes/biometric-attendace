@@ -1,6 +1,8 @@
 import json
 import logging
 
+from datetime import timedelta
+
 from django.contrib import messages
 from django.db.models import Max, Q
 from django.http import JsonResponse
@@ -246,6 +248,72 @@ def api_start_enrollment(request):
             device.status = BiometricDevice.Status.ONLINE
             device.save(update_fields=['status'])
 
+    # Cloud devices (paired, with api_key) — queue enrollment for Device Client
+    is_cloud = bool(device.api_key and device.organization_id)
+
+    if is_cloud:
+        stale_cutoff = timezone.now() - timedelta(minutes=5)
+        EnrollmentRequest.objects.filter(
+            employee=employee,
+            status__in=[EnrollmentRequest.Status.PENDING,
+                        EnrollmentRequest.Status.DISPATCHED,
+                        EnrollmentRequest.Status.IN_PROGRESS],
+            requested_at__lt=stale_cutoff,
+        ).update(
+            status=EnrollmentRequest.Status.FAILED,
+            error_message='Auto-cancelled: stale enrollment timeout',
+            completed_at=timezone.now(),
+        )
+
+        existing = EnrollmentRequest.objects.filter(
+            employee=employee,
+            status__in=[EnrollmentRequest.Status.PENDING,
+                        EnrollmentRequest.Status.DISPATCHED,
+                        EnrollmentRequest.Status.IN_PROGRESS],
+        ).first()
+        if existing:
+            return JsonResponse({
+                'status': 'error',
+                'message': f'Active enrollment already exists (#{existing.id})',
+            })
+
+        enrollment = EnrollmentRequest.objects.create(
+            employee=employee,
+            fingerprint_id=fingerprint_id,
+            device=device,
+        )
+
+        cmd = DeviceCommand.objects.create(
+            device=device,
+            employee=employee,
+            enrollment_request=enrollment,
+            command=DeviceCommand.Command.ENROLL,
+            payload={'fingerprint_id': fingerprint_id},
+            raw_command=f'ENROLL:{fingerprint_id}',
+            status=DeviceCommand.Status.QUEUED,
+        )
+
+        enrollment.status = EnrollmentRequest.Status.DISPATCHED
+        enrollment.dispatched_at = timezone.now()
+        enrollment.save(update_fields=['status', 'dispatched_at'])
+
+        DeviceEvent.objects.create(
+            device=device,
+            event_type=DeviceEvent.EventType.ENROLL_PROGRESS,
+            message=f'Cloud enrollment queued for {employee.full_name} (fp_id={fingerprint_id})',
+            employee=employee,
+            enrollment_request=enrollment,
+            fingerprint_id=fingerprint_id,
+        )
+
+        return JsonResponse({
+            'status': 'ok',
+            'message': f'Enrollment queued. Device Client will pick it up on next poll.',
+            'command_id': cmd.id,
+            'enrollment_id': enrollment.id,
+        })
+
+    # Local serial devices — use hardware service
     try:
         svc = get_hardware_service()
         result = svc.start_enrollment(device, employee, fingerprint_id)

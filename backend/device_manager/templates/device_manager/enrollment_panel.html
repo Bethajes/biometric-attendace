@@ -1,4 +1,5 @@
 {% extends "attendance/base.html" %}
+{% load static %}
 
 {% block content %}
 <section class="metrics">
@@ -12,7 +13,7 @@
     </article>
     <article class="metric-card">
         <div class="metric-label">Device Mode</div>
-        <div class="metric-value" id="active-device-mode">{{ active_device.get_mode_display|default:"—" }}</div>
+        <div class="metric-value" id="active-device-mode">{{ active_device.get_mode_display|default:"--" }}</div>
         <div class="metric-note" id="active-device-templates">{{ active_device.template_count|default:0 }} templates stored</div>
     </article>
     <article class="metric-card">
@@ -37,13 +38,25 @@
             </div>
         </div>
         <div class="panel-body">
+            <!-- Web Serial Connection Banner (shown when disconnected) -->
+            <div id="webserial-connect-banner" style="display:none;background:var(--info-bg);border-radius:8px;padding:14px;margin-bottom:16px;">
+                <div style="display:flex;align-items:center;gap:10px;">
+                    <span style="font-size:1.2rem;">&#128268;</span>
+                    <div style="flex:1;">
+                        <strong>USB Scanner Disconnected</strong>
+                        <div class="muted small">Connect your Arduino via USB to enable direct fingerprint enrollment.</div>
+                    </div>
+                    <button class="button primary" id="banner-connect-btn" onclick="enrollConnectScanner()">Connect</button>
+                </div>
+            </div>
+
             <form id="enroll-form" onsubmit="return startEnrollment(event)">
                 <div style="margin-bottom:16px;">
                     <label style="display:block;font-weight:600;margin-bottom:6px;">Target Device</label>
                     <select id="device-select" style="width:100%;padding:8px;border:1px solid var(--border,#e2e8f0);border-radius:6px;">
                         {% for d in devices %}
-                            <option value="{{ d.pk }}" data-device-name="{{ d.name }}" {% if d.pk == active_device.pk %}selected{% endif %}>
-                                {{ d.name }} ({{ d.device_id }}) — {{ d.get_status_display }}
+                            <option value="{{ d.pk }}" data-device-name="{{ d.name }}" data-is-cloud="{% if d.api_key %}true{% else %}false{% endif %}" data-is-webserial="false" {% if d.pk == active_device.pk %}selected{% endif %}>
+                                {{ d.name }} ({{ d.device_id }}) {% if d.api_key %}[Cloud] {% endif %}-- {{ d.get_status_display }}
                             </option>
                         {% empty %}
                             <option value="">No devices available</option>
@@ -54,16 +67,19 @@
                 <div style="margin-bottom:16px;">
                     <label style="display:block;font-weight:600;margin-bottom:6px;">Select Employee</label>
                     <select id="employee-select" style="width:100%;padding:8px;border:1px solid var(--border,#e2e8f0);border-radius:6px;" required>
-                        <option value="">— Choose an employee —</option>
+                        <option value="">-- Choose an employee --</option>
                         {% for emp in employees %}
                             <option value="{{ emp.pk }}" data-emp-name="{{ emp.full_name }}" data-org-id="{{ emp.organization_id }}" data-fp-id="{{ emp.fingerprint_id|default:'auto' }}">
-                                {{ emp.full_name }} ({{ emp.organization_id }}) — fp_id={{ emp.fingerprint_id|default:"auto" }}
+                                {{ emp.full_name }} ({{ emp.organization_id }}) -- fp_id={{ emp.fingerprint_id|default:"auto" }}
                             </option>
                         {% endfor %}
                     </select>
                 </div>
 
-                <button class="button primary" type="submit" id="enroll-btn">Register Fingerprint</button>
+                <div style="display:flex;gap:10px;align-items:center;">
+                    <button class="button primary" type="submit" id="enroll-btn">Register Fingerprint</button>
+                    <span class="muted small" id="enroll-mode-label"></span>
+                </div>
             </form>
 
             <!-- Live Enrollment Progress -->
@@ -154,185 +170,280 @@
         </div>
     </aside>
 </section>
+{% endblock content %}
 
+{% block extra_js %}
 <script>
-const CSRF = '{{ csrf_token }}';
-const WS_HOST = window.location.host;
-let ws = null;
-let currentEnrollmentId = null;
-let pollTimer = null;
+var CSRF = '{{ csrf_token }}';
+var WS_HOST = window.location.host;
+var ws = null;
+var currentEnrollmentId = null;
+var pollTimer = null;
 
-// ---- WebSocket Connection ----
+// ── Web Serial setup (global singleton) ────────────────────────────────
 
-function connectDeviceWS(deviceId) {
-    if (ws) { ws.close(); ws = null; }
+var serial = SmartAttendSerial.getInstance({
+    csrfToken: CSRF,
+    baseUrl: '/devices/api',
+});
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${WS_HOST}/ws/devices/${deviceId}/`);
+function initWebSerial() {
+    if (!('serial' in navigator)) return;
 
-    ws.onopen = () => {
-        document.getElementById('ws-status').className = 'ws-indicator connected';
-        document.getElementById('ws-label').textContent = 'Live';
-    };
+    serial.on('connected', function(data) {
+        updateSerialStatusUI({ state: 'connected', auto: data.auto });
+    });
 
-    ws.onclose = () => {
-        document.getElementById('ws-status').className = 'ws-indicator disconnected';
-        document.getElementById('ws-label').textContent = 'Disconnected';
-    };
+    serial.on('disconnected', function(data) {
+        updateSerialStatusUI({ state: 'disconnected', reason: data.reason });
+    });
 
-    ws.onerror = () => {
-        document.getElementById('ws-status').className = 'ws-indicator disconnected';
-        document.getElementById('ws-label').textContent = 'Error';
-    };
+    serial.on('reconnecting', function() {
+        updateSerialStatusUI({ state: 'reconnecting' });
+    });
 
-    ws.onmessage = (e) => {
-        const data = JSON.parse(e.data);
-        handleDeviceMessage(data);
-    };
-}
+    serial.on('line', function(line) {
+        addLiveFeedEntry('serial', line);
+    });
 
-function connectEnrollmentWS(enrollmentId) {
-    if (!enrollmentId) return;
+    serial.on('attendance_scan', function(event) { handleSerialEvent(event); });
+    serial.on('enroll_press_1', function(event) { handleSerialEvent(event); });
+    serial.on('enroll_press_2', function(event) { handleSerialEvent(event); });
+    serial.on('enroll_progress', function(event) { handleSerialEvent(event); });
+    serial.on('reg_success', function(event) { handleSerialEvent(event); });
+    serial.on('enroll_success', function(event) { handleSerialEvent(event); });
+    serial.on('reg_failed', function(event) { handleSerialEvent(event); });
+    serial.on('enroll_fail', function(event) { handleSerialEvent(event); });
+    serial.on('device_status', function(event) { handleSerialEvent(event); });
+    serial.on('error', function(event) { handleSerialEvent(event); });
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const enrollWs = new WebSocket(`${proto}//${WS_HOST}/ws/enrollment/${enrollmentId}/`);
-
-    enrollWs.onmessage = (e) => {
-        const data = JSON.parse(e.data);
-        handleEnrollmentMessage(data);
-    };
-
-    enrollWs.onclose = () => {};
-
-    return enrollWs;
-}
-
-// ---- Message Handlers ----
-
-function handleDeviceMessage(data) {
-    if (data.type === 'device_event') {
-        addLiveFeedEntry(data.event_type, data.message);
+    // If already connected (carried over), show immediately
+    if (serial.connected) {
+        updateSerialStatusUI({ state: 'connected', auto: true });
+        return;
     }
-    if (data.type === 'device_status_update') {
-        const modeEl = document.getElementById('active-device-mode');
-        if (modeEl && data.mode) {
-            const modeNames = {ATTENDANCE:'Attendance',ENROLLMENT:'Enrollment',DELETION:'Deletion',MAINTENANCE:'Maintenance',OFFLINE:'Offline'};
-            modeEl.textContent = modeNames[data.mode] || data.mode;
+
+    // Show "Reconnecting..." immediately while autoReconnect runs async
+    updateSerialStatusUI({ state: 'reconnecting' });
+
+    serial.autoReconnect().then(function(reconnected) {
+        if (reconnected) {
+            updateSerialStatusUI({ state: 'connected', auto: true });
+        } else {
+            updateSerialStatusUI({ state: 'disconnected', reason: 'no-prior-port' });
         }
-    }
-}
+    }).catch(function(err) {
+        console.error('[SmartAttend] autoReconnect error:', err);
+        updateSerialStatusUI({ state: 'disconnected', reason: 'reconnect-error' });
+    });
 
-function handleEnrollmentMessage(data) {
-    switch (data.type) {
-        case 'enrollment_status':
-        case 'enrollment_progress':
-            updateProgressStep(data.progress_message || data.status, data.status);
-            break;
-        case 'enrollment_complete':
-            showEnrollmentComplete(data.employee_name, data.fingerprint_id);
-            break;
-        case 'enrollment_failed':
-            showEnrollmentFailed(data.error_message);
-            break;
-    }
-}
-
-// ---- Progress Stepper Logic ----
-
-const STEPS = [
-    { keywords: ['place', 'finger', 'sensor', 'press', 'put'], step: 1, pct: 15 },
-    { keywords: ['remove', 'lift', 'off', 'take off'], step: 2, pct: 40 },
-    { keywords: ['again', 'once more', 'second', 'place'], step: 3, pct: 65 },
-    { keywords: ['processing', 'verifying', 'storing', 'template'], step: 4, pct: 85 },
-];
-
-let currentStep = 0;
-
-function updateProgressStep(message, status) {
-    const msg = (message || '').toLowerCase();
-    document.getElementById('progress-step').textContent = message || 'Processing...';
-
-    let matchedStep = 0;
-    for (const s of STEPS) {
-        if (s.keywords.some(kw => msg.includes(kw))) {
-            matchedStep = s.step;
-            break;
+    // Safety-net: if autoReconnect is still pending after 5s, re-check state
+    setTimeout(function() {
+        if (serial.connected) {
+            updateSerialStatusUI({ state: 'connected', auto: true });
         }
-    }
-
-    if (status === 'IN_PROGRESS' && matchedStep === 0) matchedStep = 2;
-    if (status === 'DISPATCHED') matchedStep = 1;
-
-    if (matchedStep > currentStep) {
-        currentStep = matchedStep;
-    }
-
-    // Update stepper UI
-    for (let i = 1; i <= 4; i++) {
-        const el = document.getElementById(`step-${i}`);
-        el.className = 'stepper-step';
-        if (i < currentStep) el.classList.add('completed');
-        else if (i === currentStep) el.classList.add('active');
-    }
-
-    // Update progress bar
-    const pct = currentStep === 1 ? 15 : currentStep === 2 ? 40 : currentStep === 3 ? 65 : currentStep === 4 ? 85 : 10;
-    document.getElementById('progress-bar').style.width = pct + '%';
-
-    addLiveFeedEntry('progress', message);
+    }, 5000);
 }
 
-function showEnrollmentComplete(employeeName, fingerprintId) {
-    currentStep = 4;
-    for (let i = 1; i <= 4; i++) {
-        const el = document.getElementById(`step-${i}`);
-        el.className = 'stepper-step completed';
+function updateSerialStatusUI(detail) {
+    var indicator = document.getElementById('ws-status');
+    var label = document.getElementById('ws-label');
+    var banner = document.getElementById('webserial-connect-banner');
+    var modeLabel = document.getElementById('enroll-mode-label');
+    var enrollBtn = document.getElementById('enroll-btn');
+
+    if (!indicator) return;
+
+    switch (detail.state) {
+        case 'connected':
+            indicator.className = 'ws-indicator connected';
+            label.textContent = 'USB Connected' + (detail.auto ? ' (auto)' : '');
+            banner.style.display = 'none';
+            if (modeLabel) {
+                modeLabel.textContent = '[ Direct Serial ]';
+                modeLabel.style.color = 'var(--accent)';
+            }
+            if (enrollBtn) enrollBtn.disabled = false;
+            break;
+        case 'reconnecting':
+            indicator.className = 'ws-indicator connecting';
+            label.textContent = 'Reconnecting...';
+            if (modeLabel) {
+                modeLabel.textContent = '[ Reconnecting... ]';
+                modeLabel.style.color = 'var(--warning)';
+            }
+            break;
+        case 'disconnected':
+        default:
+            indicator.className = 'ws-indicator disconnected';
+            label.textContent = 'USB Disconnected';
+            banner.style.display = 'block';
+            if (modeLabel) {
+                modeLabel.textContent = '[ Backend Mode ]';
+                modeLabel.style.color = 'var(--muted)';
+            }
+            break;
     }
+}
+
+function handleSerialEvent(event) {
+    switch (event.type) {
+        case 'ENROLL_PRESS_1':
+            setStep(1, 'Place your finger on the sensor...');
+            addLiveFeedEntry('info', 'Place your finger on the sensor');
+            break;
+
+        case 'ENROLL_PRESS_2':
+            setStep(2, 'Remove your finger, then place the same finger again');
+            addLiveFeedEntry('info', 'Remove finger, then place again');
+            break;
+
+        case 'ENROLL_PROGRESS':
+            handleEnrollProgress(event);
+            break;
+
+        case 'REG_SUCCESS':
+            onEnrollmentSuccess(event.fingerprintId);
+            break;
+
+        case 'ENROLL_SUCCESS':
+            onEnrollmentSuccess(event.fingerprintId);
+            break;
+
+        case 'REG_FAILED':
+        case 'ENROLL_FAIL':
+            onEnrollmentFailed(event.message);
+            break;
+
+        case 'ATTENDANCE_SCAN':
+            addLiveFeedEntry('success', 'Scan: fp_id=' + event.fingerprintId + ' score=' + event.score);
+            break;
+
+        case 'DEVICE_STATUS':
+            addLiveFeedEntry('info', 'Device: mode=' + event.mode + ' templates=' + event.templateCount);
+            break;
+
+        case 'ERROR':
+            addLiveFeedEntry('error', 'ERROR: ' + event.message);
+            break;
+    }
+}
+
+function handleEnrollProgress(event) {
+    var msg = (event.message || '').toLowerCase();
+    if (event.step === 1 || msg.indexOf('place') !== -1) {
+        setStep(1, event.message);
+    } else if (event.step === 2 || msg.indexOf('remove') !== -1) {
+        setStep(2, event.message);
+    } else if (event.step === 3 || msg.indexOf('again') !== -1) {
+        setStep(3, event.message);
+    } else if (event.step === 4 || msg.indexOf('processing') !== -1 || msg.indexOf('storing') !== -1) {
+        setStep(4, event.message);
+    }
+    addLiveFeedEntry('info', event.message);
+}
+
+function onEnrollmentSuccess(fingerprintId) {
+    setStep(4, 'Enrollment complete!');
     document.getElementById('progress-bar').style.width = '100%';
-    document.getElementById('progress-step').textContent = 'Enrollment completed successfully!';
     document.getElementById('progress-title').textContent = 'Enrollment Complete';
     document.getElementById('progress-title').style.color = 'var(--accent,#1f8a70)';
 
-    addLiveFeedEntry('success', `Fingerprint registered for ${employeeName} (fp_id=${fingerprintId})`);
+    var empSelect = document.getElementById('employee-select');
+    var empName = empSelect.options[empSelect.selectedIndex]
+        ? empSelect.options[empSelect.selectedIndex].dataset.empName
+        : 'Employee';
 
-    showResult('Enrollment Complete', `Fingerprint registered for ${employeeName} (ID: ${fingerprintId}).`, 'success');
+    addLiveFeedEntry('success', 'Fingerprint registered for ' + empName + ' (fp_id=' + fingerprintId + ')');
+    showResult('Enrollment Complete', 'Fingerprint registered for ' + empName + ' (ID: ' + fingerprintId + ').', 'success');
 
-    setTimeout(() => location.reload(), 3000);
+    bindFingerprint(empSelect.value, fingerprintId);
+
+    setTimeout(function() { location.reload(); }, 3000);
 }
 
-function showEnrollmentFailed(errorMsg) {
+function onEnrollmentFailed(message) {
     document.getElementById('progress-bar').style.width = '100%';
     document.getElementById('progress-bar').style.background = 'var(--danger,#e53e3e)';
     document.getElementById('progress-step').textContent = 'Enrollment failed!';
     document.getElementById('progress-title').textContent = 'Enrollment Failed';
     document.getElementById('progress-title').style.color = 'var(--danger,#e53e3e)';
 
-    addLiveFeedEntry('error', errorMsg);
+    addLiveFeedEntry('error', message);
+    showResult('Enrollment Failed', message || 'Unknown error occurred.', 'error');
 
-    showResult('Enrollment Failed', errorMsg || 'Unknown error occurred.', 'error');
-
-    setTimeout(() => {
+    setTimeout(function() {
         document.getElementById('enrollment-progress').style.display = 'none';
         document.getElementById('enroll-btn').disabled = false;
     }, 3000);
 }
 
+function bindFingerprint(employeeId, fingerprintId) {
+    fetch('/devices/api/webserial/enrollment/complete/', {
+        method: 'POST',
+        headers: { 'X-CSRFToken': CSRF, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            device_id: getSelectedDeviceId(),
+            employee_id: parseInt(employeeId, 10),
+            fingerprint_id: fingerprintId,
+        }),
+    }).catch(function() {});
+}
+
+// ── Web Serial enrollment connect helper ────────────────────────────────
+
+function enrollConnectScanner() {
+    var btn = document.getElementById('banner-connect-btn');
+    btn.disabled = true;
+    btn.textContent = 'Selecting...';
+
+    serial.requestPort().then(function() {
+        btn.textContent = 'Connecting...';
+        return serial.connect(getSelectedDeviceId());
+    }).then(function() {
+        addLiveFeedEntry('success', 'USB scanner connected');
+    }).catch(function(err) {
+        addLiveFeedEntry('error', 'Connection failed: ' + err.message);
+        btn.disabled = false;
+        btn.textContent = 'Connect';
+    });
+}
+
+// ── Enrollment stepper / progress ───────────────────────────────────────
+
+var currentStep = 0;
+
+function setStep(step, message) {
+    currentStep = Math.max(currentStep, step);
+    document.getElementById('progress-step').textContent = message || '';
+
+    for (var i = 1; i <= 4; i++) {
+        var el = document.getElementById('step-' + i);
+        el.className = 'stepper-step';
+        if (i < currentStep) el.classList.add('completed');
+        else if (i === currentStep) el.classList.add('active');
+    }
+
+    var pct = currentStep === 1 ? 15 : currentStep === 2 ? 40 : currentStep === 3 ? 65 : currentStep === 4 ? 100 : 5;
+    document.getElementById('progress-bar').style.width = pct + '%';
+}
+
 function addLiveFeedEntry(type, message) {
-    const feed = document.getElementById('live-feed');
+    var feed = document.getElementById('live-feed');
     if (!feed) return;
-    const time = new Date().toLocaleTimeString();
-    const icon = type === 'success' ? '✓' : type === 'error' ? '✗' : '●';
-    const color = type === 'success' ? 'var(--accent)' : type === 'error' ? 'var(--danger)' : 'var(--brand)';
-    const entry = document.createElement('div');
+    var time = new Date().toLocaleTimeString();
+    var icon = type === 'success' ? '\u2713' : type === 'error' ? '\u2717' : '\u25CF';
+    var color = type === 'success' ? 'var(--accent)' : type === 'error' ? 'var(--danger)' : 'var(--brand)';
+    var entry = document.createElement('div');
     entry.className = 'event-entry';
-    entry.innerHTML = `<span class="event-time">${time}</span><span class="event-message" style="color:${color};">${icon} ${message}</span>`;
+    entry.innerHTML = '<span class="event-time">' + time + '</span><span class="event-message" style="color:' + color + ';">' + icon + ' ' + message + '</span>';
     feed.insertBefore(entry, feed.firstChild);
     if (feed.children.length > 10) feed.removeChild(feed.lastChild);
 }
 
 function showResult(title, message, type) {
-    const box = document.getElementById('result-box');
-    const resultEl = document.getElementById('enroll-result');
+    var box = document.getElementById('result-box');
+    var resultEl = document.getElementById('enroll-result');
     resultEl.style.display = 'block';
     document.getElementById('result-title').textContent = title;
     document.getElementById('result-title').style.color = type === 'success' ? 'var(--accent,#1f8a70)' : 'var(--danger,#e53e3e)';
@@ -341,19 +452,31 @@ function showResult(title, message, type) {
     box.style.border = type === 'success' ? '1px solid #c6f6d5' : '1px solid #fed7d7';
 }
 
-// ---- Enrollment Start ----
+// ── Helpers ─────────────────────────────────────────────────────────────
+
+function getSelectedDeviceId() {
+    return parseInt(document.getElementById('device-select').value, 10) || 0;
+}
+
+// ── Enrollment Start ────────────────────────────────────────────────────
 
 function startEnrollment(e) {
     e.preventDefault();
-    const deviceId = document.getElementById('device-select').value;
-    const employeeSelect = document.getElementById('employee-select');
-    const employeeId = employeeSelect.value;
+    var deviceSelect = document.getElementById('device-select');
+    var deviceId = deviceSelect.value;
+    var employeeSelect = document.getElementById('employee-select');
+    var employeeId = employeeSelect.value;
     if (!deviceId || !employeeId) { alert('Select both device and employee.'); return false; }
 
-    const empOption = employeeSelect.options[employeeSelect.selectedIndex];
-    const empName = empOption.dataset.empName || 'Employee';
+    var empOption = employeeSelect.options[employeeSelect.selectedIndex];
+    var empName = empOption.dataset.empName || 'Employee';
+    var isCloud = deviceSelect.options[deviceSelect.selectedIndex].dataset.isCloud === 'true';
 
-    const btn = document.getElementById('enroll-btn');
+    var useWebSerial = serial && serial.connected;
+    var fpId = empOption.dataset.fpId;
+    var fingerprintId = (fpId && fpId !== 'auto') ? parseInt(fpId, 10) : parseInt(employeeId, 10);
+
+    var btn = document.getElementById('enroll-btn');
     btn.disabled = true;
     btn.textContent = 'Sending...';
 
@@ -365,34 +488,70 @@ function startEnrollment(e) {
     document.getElementById('progress-title').textContent = 'Enrollment in Progress';
     document.getElementById('progress-title').style.color = '';
     document.getElementById('progress-employee').textContent = empName;
-    for (let i = 1; i <= 4; i++) {
-        document.getElementById(`step-${i}`).className = 'stepper-step';
+    for (var i = 1; i <= 4; i++) {
+        document.getElementById('step-' + i).className = 'stepper-step';
     }
     document.getElementById('enroll-result').style.display = 'none';
     document.getElementById('enrollment-progress').style.display = 'block';
-    document.getElementById('progress-step').textContent = 'Sending ENROLL command to device...';
+    document.getElementById('progress-step').textContent = 'Starting enrollment...';
     document.getElementById('progress-bar').style.width = '5%';
 
-    addLiveFeedEntry('info', `Starting enrollment for ${empName}`);
+    addLiveFeedEntry('info', 'Starting enrollment for ' + empName);
 
-    // Connect WebSocket to device
-    connectDeviceWS(deviceId);
+    // ── Path A: Web Serial direct (send ENROLL command to Arduino) ──
+    if (useWebSerial) {
+        document.getElementById('progress-step').textContent = 'Sending ENROLL:' + fingerprintId + ' to Arduino...';
+        addLiveFeedEntry('info', 'Web Serial: sending ENROLL:' + fingerprintId);
+
+        serial.startEnrollment(fingerprintId).then(function() {
+            addLiveFeedEntry('info', 'ENROLL command sent. Waiting for finger placement...');
+            document.getElementById('progress-step').textContent = 'Place your finger on the sensor...';
+            document.getElementById('progress-bar').style.width = '10%';
+            setStep(1, 'Place your finger on the sensor...');
+            btn.disabled = false;
+            btn.textContent = 'Register Fingerprint';
+        }).catch(function(err) {
+            addLiveFeedEntry('error', 'Failed to send command: ' + err.message);
+            showEnrollmentFailed('Failed to send ENROLL command: ' + err.message);
+            btn.disabled = false;
+            btn.textContent = 'Register Fingerprint';
+        });
+        return false;
+    }
+
+    // ── Path B: Cloud or local backend (existing flow) ──
+    if (!isCloud) {
+        connectDeviceWS(deviceId);
+    }
+
+    var progressMsg = isCloud
+        ? 'Queueing enrollment for Device Client...'
+        : 'Sending ENROLL command to device...';
+    document.getElementById('progress-step').textContent = progressMsg;
+    document.getElementById('progress-bar').style.width = '5%';
+    addLiveFeedEntry('info', isCloud ? 'Enrollment queued for Device Client' : 'ENROLL command dispatched');
 
     fetch('{% url "api_start_enrollment" %}', {
         method: 'POST',
         headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
         body: JSON.stringify({device_id: parseInt(deviceId), employee_id: parseInt(employeeId)})
     })
-    .then(r => r.json())
-    .then(data => {
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
         if (data.status === 'ok') {
-            document.getElementById('progress-step').textContent = 'Command sent. Waiting for Arduino...';
+            document.getElementById('progress-step').textContent = isCloud
+                ? 'Enrollment queued. Waiting for Device Client to pick it up...'
+                : 'Command sent. Waiting for Arduino...';
             document.getElementById('progress-bar').style.width = '10%';
-            addLiveFeedEntry('info', 'ENROLL command dispatched to device');
+            addLiveFeedEntry('info', isCloud ? 'Enrollment queued' : 'ENROLL dispatched');
 
             currentEnrollmentId = data.enrollment_id;
             if (currentEnrollmentId) {
-                connectEnrollmentWS(currentEnrollmentId);
+                if (isCloud) {
+                    pollCloudEnrollment(currentEnrollmentId);
+                } else {
+                    connectEnrollmentWS(currentEnrollmentId);
+                }
             }
         } else {
             showEnrollmentFailed(data.message);
@@ -401,7 +560,7 @@ function startEnrollment(e) {
         btn.disabled = false;
         btn.textContent = 'Register Fingerprint';
     })
-    .catch(() => {
+    .catch(function() {
         showEnrollmentFailed('Request failed. Check device connection.');
         btn.disabled = false;
         btn.textContent = 'Register Fingerprint';
@@ -409,34 +568,145 @@ function startEnrollment(e) {
     return false;
 }
 
-// ---- Init ----
+// ── WebSocket (for local serial / cloud devices) ───────────────────────
 
-document.addEventListener('DOMContentLoaded', () => {
-    const deviceSelect = document.getElementById('device-select');
+function connectDeviceWS(deviceId) {
+    if (ws) { ws.close(); ws = null; }
+    var proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(proto + '//' + WS_HOST + '/ws/devices/' + deviceId + '/');
+    ws.onopen = function() {
+        document.getElementById('ws-status').className = 'ws-indicator connected';
+        document.getElementById('ws-label').textContent = 'Live';
+    };
+    ws.onclose = function() {
+        document.getElementById('ws-status').className = 'ws-indicator disconnected';
+        document.getElementById('ws-label').textContent = 'Disconnected';
+    };
+    ws.onerror = function() {
+        document.getElementById('ws-status').className = 'ws-indicator disconnected';
+        document.getElementById('ws-label').textContent = 'Error';
+    };
+    ws.onmessage = function(e) {
+        var data = JSON.parse(e.data);
+        handleDeviceMessage(data);
+    };
+}
+
+function connectEnrollmentWS(enrollmentId) {
+    if (!enrollmentId) return;
+    var proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var enrollWs = new WebSocket(proto + '//' + WS_HOST + '/ws/enrollment/' + enrollmentId + '/');
+    enrollWs.onmessage = function(e) {
+        var data = JSON.parse(e.data);
+        handleEnrollmentMessage(data);
+    };
+    return enrollWs;
+}
+
+function handleDeviceMessage(data) {
+    if (data.type === 'device_event') {
+        addLiveFeedEntry(data.event_type, data.message);
+    }
+    if (data.type === 'device_status_update') {
+        var modeEl = document.getElementById('active-device-mode');
+        if (modeEl && data.mode) {
+            var modeNames = {ATTENDANCE:'Attendance',ENROLLMENT:'Enrollment',DELETION:'Deletion',MAINTENANCE:'Maintenance',OFFLINE:'Offline'};
+            modeEl.textContent = modeNames[data.mode] || data.mode;
+        }
+    }
+}
+
+function handleEnrollmentMessage(data) {
+    switch (data.type) {
+        case 'enrollment_status':
+        case 'enrollment_progress':
+            handleEnrollProgress({
+                step: 0,
+                message: data.progress_message || data.status,
+            });
+            break;
+        case 'enrollment_complete':
+            onEnrollmentComplete(data.employee_name, data.fingerprint_id);
+            break;
+        case 'enrollment_failed':
+            onEnrollmentFailed(data.error_message);
+            break;
+    }
+}
+
+function onEnrollmentComplete(employeeName, fingerprintId) {
+    setStep(4, 'Enrollment completed successfully!');
+    document.getElementById('progress-bar').style.width = '100%';
+    document.getElementById('progress-title').textContent = 'Enrollment Complete';
+    document.getElementById('progress-title').style.color = 'var(--accent,#1f8a70)';
+    addLiveFeedEntry('success', 'Fingerprint registered for ' + employeeName + ' (fp_id=' + fingerprintId + ')');
+    showResult('Enrollment Complete', 'Fingerprint registered for ' + employeeName + ' (ID: ' + fingerprintId + ').', 'success');
+    setTimeout(function() { location.reload(); }, 3000);
+}
+
+// ── Cloud Enrollment Polling ────────────────────────────────────────────
+
+function pollCloudEnrollment(enrollmentId) {
+    if (pollTimer) clearInterval(pollTimer);
+    var lastStatus = '';
+
+    pollTimer = setInterval(function() {
+        fetch('/devices/api/enrollment/' + enrollmentId + '/progress/')
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (data.status !== lastStatus) {
+                    lastStatus = data.status;
+
+                    if (data.status === 'IN_PROGRESS' && data.progress_message) {
+                        handleEnrollProgress({ step: 0, message: data.progress_message });
+                    } else if (data.status === 'DISPATCHED') {
+                        handleEnrollProgress({ step: 0, message: 'Waiting for Device Client...' });
+                    }
+
+                    if (data.status === 'COMPLETED') {
+                        clearInterval(pollTimer);
+                        onEnrollmentComplete(data.employee_name || '', data.fingerprint_id || '');
+                    } else if (data.status === 'FAILED') {
+                        clearInterval(pollTimer);
+                        onEnrollmentFailed(data.error_message || 'Enrollment failed');
+                    }
+                }
+            })
+            .catch(function() {});
+    }, 2000);
+}
+
+// ── Init ────────────────────────────────────────────────────────────────
+
+document.addEventListener('DOMContentLoaded', function() {
+    initWebSerial();
+
+    var deviceSelect = document.getElementById('device-select');
     if (deviceSelect.value) {
         connectDeviceWS(deviceSelect.value);
     }
 
-    deviceSelect.addEventListener('change', () => {
+    deviceSelect.addEventListener('change', function() {
         if (deviceSelect.value) connectDeviceWS(deviceSelect.value);
     });
 
-    // Fallback: if there are active enrollments, poll
-    const hasActive = document.querySelectorAll('.enrollment-item').length > 0;
+    var hasActive = document.querySelectorAll('.enrollment-item').length > 0;
     if (hasActive) pollEnrollments();
 });
 
 function pollEnrollments() {
     if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => {
+    pollTimer = setInterval(function() {
         fetch('{% url "api_enrollment_list" %}')
-            .then(r => r.json())
-            .then(data => {
-                const enrollments = data.enrollments.filter(e => ['PENDING','DISPATCHED','IN_PROGRESS'].includes(e.status));
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                var enrollments = data.enrollments.filter(function(e) {
+                    return ['PENDING','DISPATCHED','IN_PROGRESS'].indexOf(e.status) !== -1;
+                });
                 document.getElementById('pending-count').textContent = enrollments.length;
                 if (enrollments.length === 0) clearInterval(pollTimer);
             })
-            .catch(() => { clearInterval(pollTimer); });
+            .catch(function() { clearInterval(pollTimer); });
     }, 3000);
 }
 </script>

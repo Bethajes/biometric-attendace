@@ -1,0 +1,614 @@
+{% extends "attendance/base.html" %}
+{% load static %}
+
+{% block content %}
+<section class="metrics">
+    <article class="metric-card">
+        <div class="metric-label">Total Devices</div>
+        <div class="metric-value">{{ device_count }}</div>
+        <div class="metric-note">Registered cloud devices</div>
+    </article>
+    <article class="metric-card">
+        <div class="metric-label">Online</div>
+        <div class="metric-value">{{ online_count }}</div>
+        <div class="metric-note">Connected and active</div>
+    </article>
+    <article class="metric-card">
+        <div class="metric-label">Pending Setup</div>
+        <div class="metric-value">{{ pending_count }}</div>
+        <div class="metric-note">Awaiting pairing</div>
+    </article>
+</section>
+
+<!-- Web Serial Connection Panel -->
+<div class="webserial-panel" id="webserial-panel">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+        <h2 style="font-size:1rem;">USB Scanner Connection</h2>
+        <span class="badge" id="webserial-support-badge">Checking...</span>
+    </div>
+
+    <div class="webserial-status" id="webserial-status-bar">
+        <div class="status-indicator disconnected" id="ws-status-dot"></div>
+        <div class="status-text">
+            <div class="status-label" id="ws-status-label">Disconnected</div>
+            <div class="status-detail" id="ws-status-detail">No USB device connected</div>
+        </div>
+    </div>
+
+    <div class="webserial-actions">
+        <button class="button primary" id="ws-connect-btn" onclick="wsConnect()">
+            Connect USB Scanner
+        </button>
+        <button class="button" id="ws-disconnect-btn" onclick="wsDisconnect()" style="display:none;">
+            Disconnect
+        </button>
+        <button class="button subtle" id="ws-test-btn" onclick="wsTestStatus()" style="display:none;">
+            Test Connection
+        </button>
+        <select id="ws-device-select" style="display:none;min-width:200px;">
+            <option value="">Select device to pair...</option>
+            {% for device in all_devices %}
+            <option value="{{ device.pk }}">{{ device.name }} ({{ device.device_id }})</option>
+            {% endfor %}
+        </select>
+    </div>
+
+    <div class="webserial-log" id="webserial-log" style="display:none;"></div>
+</div>
+
+<div class="panel" style="margin-bottom:16px;">
+    <div class="panel-header">
+        <h2>Cloud Devices</h2>
+        <button class="button primary" onclick="showAddDevice()">+ Add Device</button>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Device</th>
+                    <th>Location</th>
+                    <th>Type</th>
+                    <th>Status</th>
+                    <th>Last Seen</th>
+                    <th>Firmware</th>
+                    <th>Client</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for device in object_list %}
+                <tr>
+                    <td>
+                        <div class="person-cell">
+                            <span class="avatar">{{ device.name|slice:":2" }}</span>
+                            <div>
+                                <strong>{{ device.name }}</strong>
+                                <div class="muted small">{{ device.device_id }}</div>
+                            </div>
+                        </div>
+                    </td>
+                    <td>{{ device.location|default:"--" }}</td>
+                    <td><span class="badge">{{ device.get_device_type_display }}</span></td>
+                    <td>
+                        <span class="badge {% if device.cloud_device_status == 'ONLINE' %}success{% elif device.cloud_device_status == 'DISABLED' %}danger{% elif device.cloud_device_status == 'PENDING' %}warning{% else %}muted{% endif %}">
+                            {{ device.cloud_device_status }}
+                        </span>
+                    </td>
+                    <td>{{ device.last_seen_at|timesince|default:"Never" }}</td>
+                    <td>{{ device.firmware_version|default:"--" }}</td>
+                    <td>{{ device.client_version|default:"--" }}</td>
+                    <td class="row-actions">
+                        {% if device.cloud_device_status == 'PENDING' %}
+                            <button class="button subtle" onclick="showPairing({{ device.pk }}, '{{ device.name }}')">Pair</button>
+                        {% endif %}
+                        {% if device.cloud_device_status == 'ONLINE' %}
+                            <button class="button subtle" onclick="testDevice({{ device.pk }})">Test</button>
+                        {% endif %}
+                        {% if device.cloud_device_status != 'DISABLED' %}
+                            <button class="button subtle" onclick="toggleDevice({{ device.pk }}, 'disable')">Disable</button>
+                        {% else %}
+                            <button class="button subtle" onclick="toggleDevice({{ device.pk }}, 'enable')">Enable</button>
+                        {% endif %}
+                        <button class="button subtle danger" onclick="removeDevice({{ device.pk }})">Remove</button>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="8" class="empty">No cloud devices. Click "Add Device" to get started.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "attendance/_pagination.html" %}
+</div>
+
+<!-- Add Device Modal -->
+<div id="add-device-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:1000;align-items:center;justify-content:center;">
+    <div style="background:var(--surface);border-radius:12px;padding:32px;width:100%;max-width:480px;box-shadow:var(--shadow);">
+        <h2 style="margin:0 0 20px;">Add New Device</h2>
+        <form id="add-device-form" onsubmit="return createDevice(event)">
+            <div style="margin-bottom:16px;">
+                <label style="display:block;font-weight:600;margin-bottom:6px;">Device Name *</label>
+                <input id="device-name" type="text" required placeholder="e.g. Main Office Scanner"
+                    style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-soft);color:var(--text);">
+            </div>
+            <div style="margin-bottom:16px;">
+                <label style="display:block;font-weight:600;margin-bottom:6px;">Location</label>
+                <input id="device-location" type="text" placeholder="e.g. Reception Desk"
+                    style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-soft);color:var(--text);">
+            </div>
+            <div style="margin-bottom:20px;">
+                <label style="display:block;font-weight:600;margin-bottom:6px;">Device Type</label>
+                <select id="device-type"
+                    style="width:100%;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--surface-soft);color:var(--text);">
+                    <option value="ARDUINO_FINGERPRINT">Arduino Fingerprint Scanner</option>
+                    <option value="ESP32_FINGERPRINT">ESP32 Fingerprint Scanner</option>
+                    <option value="FACE_RECOGNITION">Face Recognition</option>
+                    <option value="OTHER">Other</option>
+                </select>
+            </div>
+            <div style="display:flex;gap:12px;justify-content:flex-end;">
+                <button type="button" class="button" onclick="hideModal('add-device-modal')">Cancel</button>
+                <button type="submit" class="button primary" id="create-btn">Create Device</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Pairing Modal (Web Serial workflow) -->
+<div id="pairing-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:1000;align-items:center;justify-content:center;">
+    <div style="background:var(--surface);border-radius:12px;padding:32px;width:100%;max-width:520px;box-shadow:var(--shadow);">
+        <h2 style="margin:0 0 8px;">Pair Device: <span id="pairing-device-name"></span></h2>
+        <p class="muted" style="margin:0 0 20px;">Connect your Arduino via USB, then pair directly from the browser.</p>
+
+        <div id="pairing-step-connect" style="margin-bottom:20px;">
+            <div class="webserial-pairing-steps">
+                <div style="font-weight:600;margin-bottom:8px;">How it works:</div>
+                <ol>
+                    <li>Connect the Arduino UNO to this computer via USB cable</li>
+                    <li>Click <strong>"Connect USB Scanner"</strong> below to select the serial port</li>
+                    <li>The browser will read fingerprint events directly from the sensor</li>
+                    <li>No desktop software or Python client required</li>
+                </ol>
+            </div>
+
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <button class="button primary" id="pair-connect-btn" onclick="pairConnectScanner()">
+                    Connect USB Scanner
+                </button>
+                <span class="muted small" id="pair-connect-status"></span>
+            </div>
+        </div>
+
+        <div id="pairing-step-pair" style="display:none;margin-bottom:20px;">
+            <div style="background:var(--success-bg);border-radius:8px;padding:14px;margin-bottom:14px;">
+                <div style="font-weight:600;color:#276749;">Scanner Connected</div>
+                <div class="muted small" id="pair-port-info"></div>
+            </div>
+
+            <button class="button primary" onclick="pairComplete()" id="pair-complete-btn">
+                Complete Pairing
+            </button>
+            <span class="muted small" id="pair-result" style="margin-left:10px;"></span>
+        </div>
+
+        <div style="display:flex;gap:12px;justify-content:flex-end;margin-top:16px;">
+            <button class="button" onclick="hideModal('pairing-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Test Result Modal -->
+<div id="test-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:1000;align-items:center;justify-content:center;">
+    <div style="background:var(--surface);border-radius:12px;padding:32px;width:100%;max-width:400px;box-shadow:var(--shadow);text-align:center;">
+        <div id="test-icon" style="font-size:3rem;margin-bottom:16px;"></div>
+        <h2 id="test-title" style="margin:0 0 8px;"></h2>
+        <p id="test-message" class="muted" style="margin:0 0 20px;"></p>
+        <button class="button primary" onclick="hideModal('test-modal')">OK</button>
+    </div>
+</div>
+{% endblock content %}
+
+{% block extra_js %}
+<script>
+const CSRF = '{{ csrf_token }}';
+const API_BASE = '/devices/api';
+let currentDeviceId = null;
+let pairDeviceId = null;
+
+// ── Global singleton ───────────────────────────────────────────────────
+
+let serial = SmartAttendSerial.getInstance({
+    csrfToken: CSRF,
+    baseUrl: API_BASE,
+});
+let activeDeviceId = null;
+
+// ── Modal helpers ──────────────────────────────────────────────────────
+
+function showModal(id) {
+    document.getElementById(id).style.display = 'flex';
+}
+
+function hideModal(id) {
+    document.getElementById(id).style.display = 'none';
+}
+
+// ── Web Serial: support check ─────────────────────────────────────────
+
+(function initSerialSupport() {
+    const badge = document.getElementById('webserial-support-badge');
+    if (!('serial' in navigator)) {
+        badge.textContent = 'Not Supported';
+        badge.className = 'badge danger';
+        document.getElementById('ws-connect-btn').disabled = true;
+        document.getElementById('ws-connect-btn').textContent = 'Web Serial Not Supported';
+    } else {
+        badge.textContent = 'Supported';
+        badge.className = 'badge success';
+    }
+})();
+
+// ── Web Serial: connection panel ──────────────────────────────────────
+
+function updateStatusUI(detail) {
+    const dot = document.getElementById('ws-status-dot');
+    const label = document.getElementById('ws-status-label');
+    const detailEl = document.getElementById('ws-status-detail');
+    const connectBtn = document.getElementById('ws-connect-btn');
+    const disconnectBtn = document.getElementById('ws-disconnect-btn');
+    const testBtn = document.getElementById('ws-test-btn');
+    const deviceSelect = document.getElementById('ws-device-select');
+    const log = document.getElementById('webserial-log');
+
+    dot.className = 'status-indicator ' + detail.state;
+
+    switch (detail.state) {
+        case 'connected':
+            label.textContent = 'Connected';
+            detailEl.textContent = 'Port: ' + (detail.portInfo || 'Serial Port');
+            connectBtn.style.display = 'none';
+            disconnectBtn.style.display = '';
+            testBtn.style.display = '';
+            deviceSelect.style.display = '';
+            log.style.display = '';
+            break;
+        case 'reconnecting':
+            label.textContent = 'Reconnecting...';
+            detailEl.textContent = 'Attempting to reconnect to device...';
+            connectBtn.style.display = 'none';
+            disconnectBtn.style.display = '';
+            testBtn.style.display = 'none';
+            break;
+        case 'disconnected':
+        default:
+            label.textContent = 'Disconnected';
+            detailEl.textContent = detail.reason === 'user-disconnect'
+                ? 'Disconnected by user'
+                : 'No USB device connected';
+            connectBtn.style.display = '';
+            connectBtn.disabled = false;
+            connectBtn.textContent = 'Connect USB Scanner';
+            disconnectBtn.style.display = 'none';
+            testBtn.style.display = 'none';
+            deviceSelect.style.display = 'none';
+            log.style.display = 'none';
+            break;
+    }
+}
+
+function appendLog(message, className) {
+    const log = document.getElementById('webserial-log');
+    const line = document.createElement('div');
+    line.className = 'log-line ' + (className || '');
+    const now = new Date().toLocaleTimeString();
+    line.textContent = now + '  ' + message;
+    log.appendChild(line);
+    log.scrollTop = log.scrollHeight;
+    while (log.children.length > 100) {
+        log.removeChild(log.firstChild);
+    }
+}
+
+function initWebSerial() {
+    if (!('serial' in navigator)) return;
+
+    serial.on('connected', function(data) {
+        updateStatusUI({ state: 'connected', portInfo: data.portInfo });
+    });
+
+    serial.on('disconnected', function(data) {
+        updateStatusUI({ state: 'disconnected', reason: data.reason });
+    });
+
+    serial.on('reconnecting', function() {
+        updateStatusUI({ state: 'reconnecting' });
+    });
+
+    serial.on('line', function(line) {
+        appendLog(line);
+    });
+
+    serial.on('attendance_scan', function(event) {
+        appendLog('>> Attendance scan: fp_id=' + event.fingerprintId + ' score=' + event.score, 'event');
+    });
+    serial.on('enroll_success', function(event) {
+        appendLog('>> Enrollment success: fp_id=' + event.fingerprintId, 'success');
+    });
+    serial.on('enroll_fail', function(event) {
+        appendLog('>> Enrollment failed: ' + event.message, 'error');
+    });
+    serial.on('enroll_progress', function(event) {
+        appendLog('>> Enrollment step ' + event.step + ': ' + event.message, 'event');
+    });
+    serial.on('device_status', function(event) {
+        appendLog('>> Device: mode=' + event.mode + ' templates=' + event.templateCount + ' fw=' + event.firmware, 'ack');
+    });
+    serial.on('ack', function(event) {
+        appendLog('>> ACK: ' + event.command, 'ack');
+    });
+    serial.on('error', function(event) {
+        appendLog('>> ERROR: ' + event.message, 'error');
+    });
+
+    // If already connected (carried over), show immediately
+    if (serial.connected) {
+        updateStatusUI({ state: 'connected', portInfo: serial._getPortLabel() });
+        return;
+    }
+
+    // Show "Reconnecting..." immediately while autoReconnect runs async
+    updateStatusUI({ state: 'reconnecting' });
+
+    serial.autoReconnect().then(function(reconnected) {
+        if (reconnected) {
+            updateStatusUI({ state: 'connected', portInfo: serial._getPortLabel() });
+        } else {
+            updateStatusUI({ state: 'disconnected', reason: 'no-prior-port' });
+        }
+    }).catch(function(err) {
+        console.error('[SmartAttend] autoReconnect error:', err);
+        updateStatusUI({ state: 'disconnected', reason: 'reconnect-error' });
+    });
+
+    // Safety-net: if autoReconnect is still pending after 5s, re-check state
+    setTimeout(function() {
+        if (serial.connected) {
+            updateStatusUI({ state: 'connected', portInfo: serial._getPortLabel() });
+        }
+    }, 5000);
+}
+
+async function wsConnect() {
+    const btn = document.getElementById('ws-connect-btn');
+    btn.disabled = true;
+    btn.textContent = 'Selecting port...';
+
+    try {
+        await serial.requestPort();
+        btn.textContent = 'Connecting...';
+
+        const selectedDeviceId = document.getElementById('ws-device-select').value;
+        if (selectedDeviceId) {
+            activeDeviceId = selectedDeviceId;
+            serial.setDeviceId(selectedDeviceId);
+        }
+
+        await serial.connect(activeDeviceId);
+        appendLog('Serial port connected', 'success');
+
+        if (activeDeviceId) {
+            try {
+                await serial._post('/webserial/pair/', {
+                    device_id: activeDeviceId,
+                    port_info: serial.port?.getInfo()?.usbProductInfo?.productName || 'Serial',
+                }, CSRF);
+                appendLog('Device paired successfully', 'success');
+            } catch (e) {
+                appendLog('Pairing request failed: ' + e.message, 'error');
+            }
+        }
+    } catch (err) {
+        appendLog('Connection failed: ' + err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Connect USB Scanner';
+    }
+}
+
+async function wsDisconnect() {
+    if (serial) {
+        await serial.disconnect();
+        appendLog('Disconnected', 'ack');
+    }
+}
+
+async function wsTestStatus() {
+    if (!serial || !serial.connected) return;
+    try {
+        await serial.requestDeviceStatus();
+        appendLog('Status request sent...', 'ack');
+    } catch (e) {
+        appendLog('Test failed: ' + e.message, 'error');
+    }
+}
+
+// ── Pairing modal ─────────────────────────────────────────────────────
+
+function showAddDevice() {
+    document.getElementById('device-name').value = '';
+    document.getElementById('device-location').value = '';
+    document.getElementById('device-type').value = 'ARDUINO_FINGERPRINT';
+    showModal('add-device-modal');
+}
+
+function createDevice(e) {
+    e.preventDefault();
+    const btn = document.getElementById('create-btn');
+    btn.disabled = true;
+    btn.textContent = 'Creating...';
+
+    fetch('{% url "api_create_cloud_device" %}', {
+        method: 'POST',
+        headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
+        body: JSON.stringify({
+            name: document.getElementById('device-name').value,
+            location: document.getElementById('device-location').value,
+            device_type: document.getElementById('device-type').value,
+        }),
+    })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        btn.disabled = false;
+        btn.textContent = 'Create Device';
+        if (data.status === 'created') {
+            hideModal('add-device-modal');
+            showPairing(data.device_pk, data.device_name);
+        } else {
+            alert(data.error || 'Failed to create device');
+        }
+    })
+    .catch(function() {
+        btn.disabled = false;
+        btn.textContent = 'Create Device';
+        alert('Request failed');
+    });
+    return false;
+}
+
+function showPairing(pk, name) {
+    pairDeviceId = pk;
+    document.getElementById('pairing-device-name').textContent = name || 'Device';
+    document.getElementById('pairing-step-connect').style.display = '';
+    document.getElementById('pairing-step-pair').style.display = 'none';
+    document.getElementById('pair-connect-status').textContent = '';
+    document.getElementById('pair-result').textContent = '';
+    showModal('pairing-modal');
+}
+
+async function pairConnectScanner() {
+    const btn = document.getElementById('pair-connect-btn');
+    const statusEl = document.getElementById('pair-connect-status');
+    btn.disabled = true;
+    btn.textContent = 'Selecting port...';
+
+    try {
+        await serial.requestPort();
+        btn.textContent = 'Connecting...';
+
+        serial.setDeviceId(pairDeviceId);
+        await serial.connect(pairDeviceId);
+
+        btn.textContent = 'Connected';
+        statusEl.textContent = '';
+        document.getElementById('pair-port-info').textContent =
+            'Port connected. Click below to complete pairing.';
+        document.getElementById('pairing-step-connect').style.display = 'none';
+        document.getElementById('pairing-step-pair').style.display = '';
+
+        activeDeviceId = pairDeviceId;
+        appendLog('Paired with device #' + pairDeviceId, 'success');
+    } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Connect USB Scanner';
+        statusEl.textContent = err.message;
+    }
+}
+
+async function pairComplete() {
+    const btn = document.getElementById('pair-complete-btn');
+    const resultEl = document.getElementById('pair-result');
+    btn.disabled = true;
+    btn.textContent = 'Pairing...';
+
+    try {
+        const resp = await fetch(API_BASE + '/webserial/pair/', {
+            method: 'POST',
+            headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                device_id: pairDeviceId,
+                port_info: serial && serial.port ? (serial.port.getInfo().usbProductInfo?.productName || 'Serial') : '',
+            }),
+        });
+        const data = await resp.json();
+
+        if (data.status === 'paired') {
+            resultEl.textContent = 'Paired successfully!';
+            resultEl.style.color = 'var(--accent)';
+            setTimeout(function() { location.reload(); }, 1500);
+        } else {
+            resultEl.textContent = data.error || 'Pairing failed';
+            resultEl.style.color = 'var(--danger)';
+            btn.disabled = false;
+            btn.textContent = 'Complete Pairing';
+        }
+    } catch (e) {
+        resultEl.textContent = 'Network error: ' + e.message;
+        resultEl.style.color = 'var(--danger)';
+        btn.disabled = false;
+        btn.textContent = 'Complete Pairing';
+    }
+}
+
+// ── Existing device actions ────────────────────────────────────────────
+
+function testDevice(pk) {
+    document.getElementById('test-icon').textContent = '...';
+    document.getElementById('test-title').textContent = 'Testing...';
+    document.getElementById('test-message').textContent = 'Sending test command to device...';
+    document.getElementById('test-title').style.color = '';
+    showModal('test-modal');
+
+    fetch('/devices/api/cloud-devices/' + pk + '/test/', {
+        method: 'POST',
+        headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
+    })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+        if (data.status === 'ok') {
+            document.getElementById('test-icon').textContent = '\u2713';
+            document.getElementById('test-title').textContent = 'Device is responding';
+            document.getElementById('test-title').style.color = 'var(--accent)';
+            document.getElementById('test-message').textContent = data.response || 'Connection verified.';
+        } else {
+            document.getElementById('test-icon').textContent = '\u2717';
+            document.getElementById('test-title').textContent = 'Device not responding';
+            document.getElementById('test-title').style.color = 'var(--danger)';
+            document.getElementById('test-message').textContent = data.message || 'Device may be offline.';
+        }
+    })
+    .catch(function() {
+        document.getElementById('test-icon').textContent = '\u2717';
+        document.getElementById('test-title').textContent = 'Test failed';
+        document.getElementById('test-title').style.color = 'var(--danger)';
+        document.getElementById('test-message').textContent = 'Could not reach the server.';
+    });
+}
+
+function toggleDevice(pk, action) {
+    if (!confirm(action === 'disable' ? 'Disable this device?' : 'Enable this device?')) return;
+    fetch('/devices/api/cloud-devices/' + pk + '/toggle/', {
+        method: 'POST',
+        headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
+        body: JSON.stringify({action: action}),
+    })
+    .then(function(r) { return r.json(); })
+    .then(function() { location.reload(); });
+}
+
+function removeDevice(pk) {
+    if (!confirm('Remove this device? This cannot be undone.')) return;
+    fetch('/devices/api/cloud-devices/' + pk + '/remove/', {
+        method: 'POST',
+        headers: {'X-CSRFToken': CSRF, 'Content-Type': 'application/json'},
+    })
+    .then(function(r) { return r.json(); })
+    .then(function() { location.reload(); });
+}
+
+// ── Auto-reconnect on page load ──────────────────────────────────────
+
+document.addEventListener('DOMContentLoaded', function() {
+    if (!('serial' in navigator)) return;
+    initWebSerial();
+});
+</script>
+{% endblock %}

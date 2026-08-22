@@ -1,0 +1,49 @@
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+    {% if icon == "paper" %}
+        <path d="M4 4h16v16H4z"/><path d="M4 10h16"/><path d="M8 14h8"/><path d="M8 17h5"/>
+    {% elif icon == "calc" %}
+        <rect x="4" y="2.5" width="16" height="19" rx="2"/><path d="M8 6.5h8"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M8 16h.01"/><path d="M12 16h.01"/><path d="M16 16h.01"/>
+    {% elif icon == "alert" %}
+        <path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4"/><path d="M12 17h.01"/>
+    {% elif icon == "visibility" %}
+        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>
+    {% elif icon == "fingerprint" %}
+        <path d="M12 3a5 5 0 0 1 5 5"/><path d="M12 7a1.5 1.5 0 0 1 1.5 1.5"/><path d="M12 3a9 9 0 0 1 9 9"/><path d="M12 7a5 5 0 0 0-5 5"/><path d="M12 12v7"/><path d="M9 15a3 3 0 0 0 6 0"/><path d="M12 19a1.5 1.5 0 0 1-1.5-1.5"/><path d="M12 15a1.5 1.5 0 0 1 1.5 1.5"/>
+    {% elif icon == "calendar" %}
+        <rect x="3" y="4.5" width="18" height="17" rx="2"/><path d="M8 2.5v4"/><path d="M16 2.5v4"/><path d="M3 9.5h18"/><path d="M8 13.5h3"/><path d="M14 13.5h2"/>
+    {% elif icon == "clock" %}
+        <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+    {% elif icon == "wallet" %}
+        <rect x="2.5" y="6" width="19" height="14" rx="2.5"/><path d="M2.5 10h19"/><circle cx="16" cy="14" r="1.2"/>
+    {% elif icon == "bolt" %}
+        <path d="M13 2 4.5 13.5H11L9.5 22 18 10.5h-6.5L13 2z"/>
+    {% elif icon == "chart" %}
+        <path d="M3 3v18h18"/><path d="M7 15v-3"/><path d="M11 15V8"/><path d="M15 15v-6"/><path d="M19 15v-2"/>
+    {% elif icon == "doc" %}
+        <path d="M6 2.5h8l4 4V21H6z"/><path d="M14 2.5v4h4"/><path d="M9 12h6"/><path d="M9 15.5h6"/>
+    {% elif icon == "chip" %}
+        <rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2.5v3"/><path d="M15 2.5v3"/><path d="M9 18.5v3"/><path d="M15 18.5v3"/><path d="M2.5 9h3"/><path d="M2.5 15h3"/><path d="M18.5 9h3"/><path d="M18.5 15h3"/>
+    {% elif icon == "face" %}
+        <circle cx="12" cy="12" r="9"/><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M9 15a3.5 3.5 0 0 0 6 0"/>
+    {% elif icon == "building" %}
+        <rect x="4" y="3" width="16" height="18"/><path d="M4 9h16"/><path d="M9 21v-6h6v6"/><path d="M8 6h.01"/><path d="M12 6h.01"/><path d="M16 6h.01"/>
+    {% elif icon == "users" %}
+        <circle cx="9" cy="8" r="3.5"/><path d="M2.5 20v-1.5a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5V20"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8"/><path d="M18.5 20v-1.5a5 5 0 0 0-3-4.6"/>
+    {% elif icon == "rule" %}
+        <path d="M4 3.5h16v4H4z"/><path d="M4 12.5h16v4H4z"/><path d="M4 17.5h16v3H4z"/><path d="M12 5.5v6"/><path d="M12 14.5v4"/>
+    {% elif icon == "bridge" %}
+        <path d="M2 12c3-6 17-6 20 0"/><path d="M6 12v5"/><path d="M18 12v5"/><path d="M4 21h16"/>
+    {% elif icon == "cloud" %}
+        <path d="M7 18a4.5 4.5 0 0 1-.5-9A6 6 0 0 1 18 9.5a3.5 3.5 0 0 1 0 8.5H7z"/>
+    {% elif icon == "lock" %}
+        <rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>
+    {% elif icon == "role" %}
+        <circle cx="12" cy="7" r="3.5"/><path d="M5 20v-1a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v1"/><path d="M12 12v3"/>
+    {% elif icon == "org" %}
+        <rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h3a3 3 0 0 1 3 3v6"/>
+    {% elif icon == "api" %}
+        <path d="M4 8v8"/><path d="M12 4v16"/><path d="M20 8v8"/><path d="M2 12h4"/><path d="M10 12h4"/><path d="M18 12h4"/>
+    {% elif icon == "device" %}
+        <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18.5h3"/><path d="M12 9v-3.5"/>
+    {% endif %}
+</svg>

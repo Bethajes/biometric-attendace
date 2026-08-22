@@ -1,0 +1,47 @@
+<footer class="site-footer">
+    <div class="footer-inner">
+        <div class="footer-brand">
+            {% include "landing/partials/logo.html" %}
+            <p>SmartAttend connects biometric attendance hardware with HR and payroll — so attendance, working hours, and pay work as one system.</p>
+        </div>
+
+        <nav class="footer-col" aria-label="Product">
+            <h3>Product</h3>
+            <ul>
+                <li><a href="#features">Features</a></li>
+                <li><a href="#biometric-attendance">Attendance</a></li>
+                <li><a href="#payroll">Payroll</a></li>
+                <li><a href="#dashboard-preview">Reports</a></li>
+            </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="Company">
+            <h3>Company</h3>
+            <ul>
+                <li><a href="#about">About</a></li>
+                <li><a href="#contact">Contact</a></li>
+            </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="Resources">
+            <h3>Resources</h3>
+            <ul>
+                <li><a href="#how-it-works">Documentation</a></li>
+                <li><a href="#contact">Support</a></li>
+            </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="Legal">
+            <h3>Legal</h3>
+            <ul>
+                <li><a href="{% url 'legal' %}#privacy">Privacy</a></li>
+                <li><a href="{% url 'legal' %}#terms">Terms</a></li>
+            </ul>
+        </nav>
+    </div>
+
+    <div class="footer-bottom">
+        <p>&copy; <span id="footer-year"></span> SmartAttend. All rights reserved.</p>
+        <p class="footer-status"><span class="status-dot" aria-hidden="true"></span> Workforce management platform</p>
+    </div>
+</footer>

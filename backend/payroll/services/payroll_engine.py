@@ -155,12 +155,7 @@ class PayrollEngine:
                     amount=amount, rate=amount, is_taxable=True,
                 )
 
-        for allowance in Allowance.objects.filter(employee=employee).filter(
-            DQ(period=period)
-            | DQ(is_recurring=True, period__isnull=True)
-            | (DQ(period__isnull=True, effective_from__lte=period.end_date)
-               & (DQ(effective_to__isnull=True) | DQ(effective_to__gte=period.start_date)))
-        ):
+        for allowance in self._period_allowances(employee, period):
             total_allowances += allowance.amount
             add_item(
                 item_type=PayrollItem.ItemType.ALLOWANCE,
@@ -172,13 +167,7 @@ class PayrollEngine:
 
         total_bonuses = ZERO
         if profile.bonus_eligible:
-            bonuses = Bonus.objects.filter(
-                employee=employee, status=Bonus.Status.APPROVED,
-            ).filter(
-                DQ(period=period)
-                | DQ(period__isnull=True, bonus_date__gte=period.start_date, bonus_date__lte=period.end_date)
-            )
-            for bonus in bonuses:
+            for bonus in self._period_bonuses(employee, period):
                 total_bonuses += bonus.amount
                 add_item(
                     item_type=PayrollItem.ItemType.BONUS,
@@ -201,16 +190,7 @@ class PayrollEngine:
 
         total_company_deductions = ZERO
         total_penalties = ZERO
-        deductions = Deduction.objects.filter(
-            employee=employee,
-            status__in=[Deduction.Status.APPROVED, Deduction.Status.APPLIED],
-        ).filter(
-            DQ(period=period)
-            | DQ(period__isnull=True,
-                 deduction_date__gte=period.start_date,
-                 deduction_date__lte=period.end_date)
-        )
-        for ded in deductions:
+        for ded in self._period_deductions(employee, period):
             total_company_deductions += ded.amount
             item_type = (
                 PayrollItem.ItemType.PENALTY
@@ -416,16 +396,43 @@ class PayrollEngine:
             return ZERO, ZERO
 
         rule_set = self._resolve_ot_rules(profile, period)
+        lines, total_amount, total_hours = self._ot_bucket_lines(rule_set, time_summary, hourly_rate)
+        ot_records = []
+
+        for line in lines:
+            ot_records.append(
+                OvertimeRecord(
+                    employee=employee, period=period, work_date=period.end_date,
+                    overtime_type=line['overtime_type'], minutes=line['minutes'],
+                    multiplier=line['multiplier'], hourly_rate=hourly_rate,
+                    amount=line['amount'],
+                    notes=f'Aggregated {line["overtime_type"]} OT for period',
+                )
+            )
+            add_item(
+                item_type=PayrollItem.ItemType.OVERTIME,
+                direction=PayrollItem.Direction.EARNING,
+                code=f'OT_{line["overtime_type"]}',
+                description=f'{line["overtime_type"].title()} Overtime ({line["hours"]}h × {line["multiplier"]})',
+                quantity=line['hours'], rate=hourly_rate * line['multiplier'],
+                amount=line['amount'], is_taxable=True,
+            )
+
+        if ot_records:
+            OvertimeRecord.objects.bulk_create(ot_records)
+        return total_amount, total_hours
+
+    def _ot_bucket_lines(self, rule_set, time_summary, hourly_rate):
+        """Pure computation of overtime buckets — no DB writes."""
         buckets = [
             ('WEEKDAY', time_summary.weekday_ot_minutes, Decimal('1.50')),
             ('WEEKEND', time_summary.weekend_ot_minutes, Decimal('2.00')),
             ('HOLIDAY', time_summary.holiday_ot_minutes, Decimal('2.50')),
             ('NIGHT', time_summary.night_ot_minutes, Decimal('1.75')),
         ]
+        lines = []
         total_amount = ZERO
         total_hours = ZERO
-        ot_records = []
-
         for ot_type, minutes, default_mult in buckets:
             if minutes <= 0:
                 continue
@@ -434,26 +441,11 @@ class PayrollEngine:
             amount = (hourly_rate * hours * multiplier).quantize(TWOPLACES, rounding=ROUND_HALF_UP)
             total_amount += amount
             total_hours += hours
-            ot_records.append(
-                OvertimeRecord(
-                    employee=employee, period=period, work_date=period.end_date,
-                    overtime_type=ot_type, minutes=minutes, multiplier=multiplier,
-                    hourly_rate=hourly_rate, amount=amount,
-                    notes=f'Aggregated {ot_type} OT for period',
-                )
-            )
-            add_item(
-                item_type=PayrollItem.ItemType.OVERTIME,
-                direction=PayrollItem.Direction.EARNING,
-                code=f'OT_{ot_type}',
-                description=f'{ot_type.title()} Overtime ({hours}h × {multiplier})',
-                quantity=hours, rate=hourly_rate * multiplier,
-                amount=amount, is_taxable=True,
-            )
-
-        if ot_records:
-            OvertimeRecord.objects.bulk_create(ot_records)
-        return total_amount, total_hours.quantize(TWOPLACES)
+            lines.append({
+                'overtime_type': ot_type, 'minutes': minutes,
+                'hours': hours, 'multiplier': multiplier, 'amount': amount,
+            })
+        return lines, total_amount, total_hours.quantize(TWOPLACES).quantize(TWOPLACES)
 
     def _calculate_attendance_deductions(self, profile, time_summary, hourly_rate, daily_rate, add_item):
         policy = self._resolve_deduction_policy(profile)
@@ -530,9 +522,195 @@ class PayrollEngine:
 
         return total
 
+    def _period_allowances(self, employee, period):
+        return Allowance.objects.filter(employee=employee).filter(
+            DQ(period=period)
+            | DQ(is_recurring=True, period__isnull=True)
+            | (DQ(period__isnull=True, effective_from__lte=period.end_date)
+               & (DQ(effective_to__isnull=True) | DQ(effective_to__gte=period.start_date)))
+        )
+
+    def _period_bonuses(self, employee, period):
+        return Bonus.objects.filter(
+            employee=employee, status=Bonus.Status.APPROVED,
+        ).filter(
+            DQ(period=period)
+            | DQ(period__isnull=True, bonus_date__gte=period.start_date, bonus_date__lte=period.end_date)
+        )
+
+    def _period_deductions(self, employee, period):
+        return Deduction.objects.filter(
+            employee=employee,
+            status__in=[Deduction.Status.APPROVED, Deduction.Status.APPLIED],
+        ).filter(
+            DQ(period=period)
+            | DQ(period__isnull=True,
+                 deduction_date__gte=period.start_date,
+                 deduction_date__lte=period.end_date)
+        )
+
     @staticmethod
     def _leave_impact_lookup():
         return {
             row.leave_type: {'is_paid': row.is_paid, 'pay_percentage': row.pay_percentage}
             for row in LeavePayrollImpact.objects.all()
+        }
+
+    # ── Read-only preview (no DB writes) ────────────────────────────────
+
+    def preview_period(self, period, employees=None):
+        """Compute in-memory payroll previews for a period without persisting."""
+        qs = employees or Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        if hasattr(qs, 'select_related'):
+            qs = qs.select_related('department', 'salary_profile')
+        leave_lookup = self._leave_impact_lookup()
+        rows = []
+        for employee in qs:
+            try:
+                row = self.preview_employee(period, employee, leave_lookup=leave_lookup)
+            except SalaryProfile.DoesNotExist:
+                continue
+            if row:
+                rows.append(row)
+        return rows
+
+    def preview_employee(self, period, employee, leave_lookup=None):
+        """Mirror of calculate_employee math that never touches the database."""
+        try:
+            profile = employee.salary_profile
+        except SalaryProfile.DoesNotExist:
+            return None
+        if not profile.is_active:
+            return None
+
+        leave_lookup = leave_lookup or self._leave_impact_lookup()
+        time_engine = TimeTrackingEngine(leave_impact_lookup=leave_lookup)
+        time_summary = time_engine.summarize_period(
+            employee=employee,
+            start_date=period.start_date,
+            end_date=period.end_date,
+            expected_daily_hours=profile.expected_daily_hours,
+            expected_monthly_hours=profile.expected_monthly_hours,
+        )
+
+        hourly_rate = self._resolve_hourly_rate(profile)
+        daily_rate = self._resolve_daily_rate(profile, hourly_rate)
+        basic_salary = self._resolve_basic(profile)
+        attendance_salary_field = self._calculate_attendance_salary(basic_salary, time_summary)
+
+        total_allowances = ZERO
+        taxable_allowances = ZERO
+        for _code, _label, amount in [
+            ('TRANSPORT', 'Transport Allowance', profile.transport_allowance),
+            ('HOUSING', 'Housing Allowance', profile.housing_allowance),
+            ('COMMUNICATION', 'Communication Allowance', profile.communication_allowance),
+            ('MEAL', 'Meal Allowance', profile.meal_allowance),
+            ('OTHER', 'Other Allowances', profile.other_allowances),
+        ]:
+            if amount and amount > 0:
+                total_allowances += amount
+                taxable_allowances += amount
+        for allowance in self._period_allowances(employee, period):
+            total_allowances += allowance.amount
+            if allowance.is_taxable:
+                taxable_allowances += allowance.amount
+
+        total_bonuses = ZERO
+        taxable_bonuses = ZERO
+        if profile.bonus_eligible:
+            for bonus in self._period_bonuses(employee, period):
+                total_bonuses += bonus.amount
+                if bonus.is_taxable:
+                    taxable_bonuses += bonus.amount
+
+        ot_amount = ZERO
+        ot_hours = ZERO
+        if profile.overtime_eligible:
+            rule_set = self._resolve_ot_rules(profile, period)
+            _lines, ot_amount, ot_hours = self._ot_bucket_lines(rule_set, time_summary, hourly_rate)
+
+        attendance_deduction = ZERO
+        if profile.apply_attendance_deductions:
+            attendance_deduction = self._calculate_attendance_deductions(
+                profile, time_summary, hourly_rate, daily_rate,
+                add_item=lambda **_kwargs: None,
+            )
+        policy = self._resolve_deduction_policy(profile)
+        if policy and policy.unpaid_leave_deducts and time_summary.unpaid_leave_days > 0:
+            unpaid_leave_deduction = (daily_rate * time_summary.unpaid_leave_days).quantize(TWOPLACES)
+            if unpaid_leave_deduction > 0:
+                attendance_deduction += unpaid_leave_deduction
+
+        company_deductions = ZERO
+        penalties = ZERO
+        penalty_types = {
+            Deduction.DeductionType.DISCIPLINARY,
+            Deduction.DeductionType.LATE_ARRIVAL,
+            Deduction.DeductionType.UNAUTHORIZED_ABSENCE,
+        }
+        for ded in self._period_deductions(employee, period):
+            company_deductions += ded.amount
+            if ded.deduction_type in penalty_types:
+                penalties += ded.amount
+
+        gross = (attendance_salary_field + total_allowances + total_bonuses + ot_amount).quantize(TWOPLACES)
+        taxable = (
+            attendance_salary_field + taxable_allowances + taxable_bonuses + ot_amount
+        ).quantize(TWOPLACES)
+
+        tax_result = self.tax_engine.compute(
+            taxable_income=taxable,
+            basic_salary=attendance_salary_field,
+            gross_salary=gross,
+            rule_set=profile.tax_rule_set or period.tax_rule_set,
+            tax_exempt=profile.tax_category == SalaryProfile.TaxCategory.EXEMPT,
+            pension_eligible=profile.pension_eligible,
+        )
+
+        total_gov = (
+            tax_result.income_tax + tax_result.pension_employee + tax_result.other_government
+        ).quantize(TWOPLACES)
+        for contrib in tax_result.employee_contributions:
+            if 'PENSION' not in contrib.contribution_type and contrib.contribution_type != 'OTHER_GOVERNMENT':
+                total_gov += contrib.amount
+        total_gov = total_gov.quantize(TWOPLACES)
+
+        net = (gross - total_gov - company_deductions - attendance_deduction).quantize(TWOPLACES)
+        if net < 0:
+            net = ZERO
+
+        other_deductions = (
+            company_deductions + attendance_deduction + penalties + tax_result.other_government
+        )
+        return {
+            'payroll_id': None,
+            'employee_id': employee.id,
+            'employee_name': employee.full_name,
+            'employee_code': employee.organization_id,
+            'department': employee.department.name if employee.department else '',
+            'status': 'PREVIEW',
+            'currency': profile.currency,
+            'attendance': {
+                'expected_hours': time_summary.expected_hours,
+                'worked_hours': time_summary.worked_hours,
+                'late_hours': (Decimal(time_summary.late_minutes) / Decimal('60')).quantize(Decimal('0.01')),
+                'late_minutes': time_summary.late_minutes,
+                'overtime_hours': ot_hours,
+                'absent_days': time_summary.absent_days,
+                'missing_hours': time_summary.missing_hours,
+                'present_days': time_summary.present_days,
+            },
+            'salary': {
+                'basic_salary': attendance_salary_field,
+                'attendance_adjustment': attendance_deduction,
+                'overtime': ot_amount,
+                'bonus': total_bonuses,
+                'allowances': total_allowances,
+                'gross_salary': gross,
+                'pension': tax_result.pension_employee,
+                'income_tax': tax_result.income_tax,
+                'other_deductions': other_deductions,
+                'total_deductions': gross - net,
+                'net_salary': net,
+            },
         }

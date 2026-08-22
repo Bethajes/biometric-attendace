@@ -1,6 +1,7 @@
 """Base Django settings for SmartAttend."""
 
 import os
+import sys
 import urllib.parse
 from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
@@ -27,7 +28,7 @@ if not SECRET_KEY:
 
 DEBUG = get_env_bool('DEBUG', False)
 
-ALLOWED_HOSTS = [host.strip() for host in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if host.strip()]
+ALLOWED_HOSTS = ['biometric.agrigebeta.com', 'www.biometric.agrigebeta.com', 'localhost', '127.0.0.1']
 
 def parse_database_url(db_url):
     if not db_url:
@@ -58,8 +59,14 @@ def parse_database_url(db_url):
         }
     raise ImproperlyConfigured(f'Unsupported DATABASE_URL scheme: {url.scheme}')
 
+def _active_database_url():
+    """Tests never touch the remote/production database unless explicitly asked."""
+    if 'test' in sys.argv:
+        return os.getenv('TEST_DATABASE_URL', f'sqlite:///{BASE_DIR / "db.sqlite3"}')
+    return os.getenv('DATABASE_URL', f'sqlite:///{BASE_DIR / "db.sqlite3"}')
+
 DATABASES = {
-    'default': parse_database_url(os.getenv('DATABASE_URL', f'sqlite:///{BASE_DIR / "db.sqlite3"}'))
+    'default': parse_database_url(_active_database_url())
 }
 
 INSTALLED_APPS = [
@@ -78,6 +85,7 @@ INSTALLED_APPS = [
     'attendance',
     'device_manager',
     'payroll',
+    'api',
 ]
 
 MIDDLEWARE = [
@@ -114,9 +122,10 @@ ASGI_APPLICATION = 'config.asgi.application'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-LOGIN_URL = '/login/'
-LOGIN_REDIRECT_URL = '/'
-LOGOUT_REDIRECT_URL = '/login/'
+# The React SPA is the single login surface; Django auth redirects land there.
+LOGIN_URL = '/app/login/'
+LOGIN_REDIRECT_URL = '/app/'
+LOGOUT_REDIRECT_URL = '/app/login/'
 
 REDIS_URL = os.getenv('REDIS_URL', 'redis://127.0.0.1:6379/0')
 CHANNEL_LAYERS = {
@@ -129,18 +138,21 @@ CHANNEL_LAYERS = {
 }
 
 REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework.authentication.SessionAuthentication',
+    ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
 }
 
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'Africa/Nairobi'
 USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_DIRS = [BASE_DIR / 'static']
+STATICFILES_DIRS = [BASE_DIR / 'static'] if (BASE_DIR / 'static').exists() else []
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'

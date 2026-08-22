@@ -64,6 +64,23 @@
         </main>
     </div>
     <script src="{% static 'attendance/js/app.js' %}"></script>
+    <script src="{% static 'attendance/js/web-serial.js' %}"></script>
+    <script>
+    (function() {
+        if (!('serial' in navigator)) return;
+        document.addEventListener('DOMContentLoaded', function() {
+            var serial = SmartAttendSerial.getInstance({
+                csrfToken: '{{ csrf_token }}',
+                baseUrl: '/devices/api',
+            });
+            serial.autoReconnect().then(function(reconnected) {
+                if (reconnected) {
+                    console.log('%c[BASE] Auto-reconnected on page load', 'color: #00ff00;');
+                }
+            }).catch(function() {});
+        });
+    })();
+    </script>
     {% block extra_js %}{% endblock %}
 </body>
 </html>

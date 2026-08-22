@@ -56,6 +56,22 @@ from .services.time_tracking_engine import TimeTrackingEngine
 logger = logging.getLogger(__name__)
 
 
+class LandingPageView(TemplateView):
+    """Public marketing landing page for SmartAttend.
+
+    Visible to anonymous and signed-in users alike; the navbar adapts
+    between Log in / Get Started and Dashboard / Log out.
+    """
+
+    template_name = 'landing/index.html'
+
+
+class LegalPageView(TemplateView):
+    """Static privacy / terms page used by the public landing page footer."""
+
+    template_name = 'landing/legal.html'
+
+
 class EnterpriseContextMixin:
     page_title = ''
     active_nav = ''
@@ -73,6 +89,7 @@ class EnterpriseContextMixin:
             ('shifts', 'Shifts', 'shift_list'),
             ('attendance', 'Attendance', 'attendance_records'),
             ('devices', 'Devices', 'device_dashboard'),
+            ('cloud_devices', 'Cloud Devices', 'cloud_device_list'),
             ('leave', 'Leave', 'leave_list'),
             ('holidays', 'Holidays', 'holiday_list'),
             ('overtime', 'Overtime', 'overtime_list'),
@@ -188,6 +205,7 @@ class DashboardView(EnterpriseContextMixin, TemplateView):
                 AttendanceRecord.Status.LATE,
                 AttendanceRecord.Status.EARLY_LEAVE,
                 AttendanceRecord.Status.OVERTIME,
+                AttendanceRecord.Status.UNEXPECTED,
             ]).count(),
             'late_count': records_today.filter(status=AttendanceRecord.Status.LATE).count(),
             'absent_count': records_today.filter(status=AttendanceRecord.Status.ABSENT).count(),
@@ -259,6 +277,7 @@ class EmployeeDetailView(EnterpriseContextMixin, DetailView):
             AttendanceRecord.Status.LATE,
             AttendanceRecord.Status.EARLY_LEAVE,
             AttendanceRecord.Status.OVERTIME,
+            AttendanceRecord.Status.UNEXPECTED,
         ]).count()
         context.update({
             'current_schedule': AttendanceEngine().get_schedule(employee, timezone.localdate()),
@@ -575,6 +594,33 @@ def attendance_api(request):
             scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
             log_entry = AttendanceLog.objects.create(employee=employee, scan_type=scan_type)
             record = engine.calculate_employee_day(employee, today)
+
+            # Broadcast to dashboard live activity WebSocket group
+            try:
+                from channels.layers import get_channel_layer
+                from asgiref.sync import async_to_sync
+                channel_layer = get_channel_layer()
+                if channel_layer:
+                    async_to_sync(channel_layer.group_send)(
+                        'dashboard_live_activity',
+                        {
+                            'type': 'dashboard.attendance.event',
+                            'device_id': 0,
+                            'device_name': 'Direct API',
+                            'fingerprint_id': fp_id,
+                            'employee_id': employee.id,
+                            'employee_name': employee.full_name,
+                            'organization_id': employee.organization_id or '',
+                            'department': employee.department.name if employee.department else 'Unassigned',
+                            'job_title': employee.job_title or '',
+                            'scan_type': scan_type,
+                            'status': record.status,
+                            'message': f'{scan_type} for {employee.full_name}',
+                            'timestamp': log_entry.timestamp.isoformat(),
+                        },
+                    )
+            except Exception:
+                logger.exception('Failed to broadcast dashboard live activity')
 
             return JsonResponse({
                 'status': 'success',

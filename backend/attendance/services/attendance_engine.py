@@ -166,7 +166,7 @@ class AttendanceEngine:
         if holiday:
             if logs:
                 return AttendanceDecision(
-                    AttendanceRecord.Status.UNEXPECTED,
+                    AttendanceRecord.Status.PRESENT,
                     worked_minutes=self.worked_minutes(check_in, check_out),
                     notes=f'Attendance recorded during holiday: {holiday.name}',
                 )
@@ -175,7 +175,7 @@ class AttendanceEngine:
         if leave:
             if logs:
                 return AttendanceDecision(
-                    AttendanceRecord.Status.UNEXPECTED,
+                    AttendanceRecord.Status.PRESENT,
                     worked_minutes=self.worked_minutes(check_in, check_out),
                     notes=f'Attendance recorded during approved {leave.get_leave_type_display()} leave.',
                 )

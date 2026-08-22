@@ -2,9 +2,12 @@ venv/
 .env
 db.sqlite3
 backend/db.sqlite3
+*.sqlite3
 media/
 staticfiles/
 __pycache__/
 *.pyc
 .idea/
 .vscode/
+node_modules/
+frontend/dist/

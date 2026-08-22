@@ -3,10 +3,15 @@
 {% block content %}
 <section class="metrics">
     <article class="metric-card"><div class="metric-label">Active Employees</div><div class="metric-value">{{ employee_count }}</div><div class="metric-note">{{ department_count }} departments</div></article>
-    <article class="metric-card"><div class="metric-label">Present Today</div><div class="metric-value">{{ present_count }}</div><div class="metric-note">{{ today }}</div></article>
-    <article class="metric-card"><div class="metric-label">Late Today</div><div class="metric-value">{{ late_count }}</div><div class="metric-note">After grace period</div></article>
-    <article class="metric-card"><div class="metric-label">Absent Today</div><div class="metric-value">{{ absent_count }}</div><div class="metric-note">{{ weekly_overtime }} overtime minutes this week</div></article>
+    <article class="metric-card"><div class="metric-label">Present Today</div><div class="metric-value" id="present-count">{{ present_count }}</div><div class="metric-note">{{ today }}</div></article>
+    <article class="metric-card"><div class="metric-label">Late Today</div><div class="metric-value" id="late-count">{{ late_count }}</div><div class="metric-note">After grace period</div></article>
+    <article class="metric-card"><div class="metric-label">Absent Today</div><div class="metric-value" id="absent-count">{{ absent_count }}</div><div class="metric-note">{{ weekly_overtime }} overtime minutes this week</div></article>
 </section>
+
+<div id="dash-scanner-bar" style="display:flex;align-items:center;gap:10px;margin-bottom:16px;padding:10px 16px;border-radius:8px;background:var(--surface-soft);border:1px solid var(--line);">
+    <div id="dash-scanner-dot" style="width:10px;height:10px;border-radius:50%;background:#cbd5e0;flex-shrink:0;"></div>
+    <span id="dash-scanner-label" style="font-size:0.85rem;color:var(--muted);">USB Scanner: checking...</span>
+</div>
 
 <section class="grid-2">
     <div class="panel">
@@ -59,6 +64,43 @@
 
 <script>
 (function() {
+    // Scanner status indicator
+    if ('serial' in navigator) {
+        var dot = document.getElementById('dash-scanner-dot');
+        var label = document.getElementById('dash-scanner-label');
+        var serial = SmartAttendSerial.getInstance();
+
+        function updateScannerUI(state, detail) {
+            if (!dot || !label) return;
+            switch (state) {
+                case 'connected':
+                    dot.style.background = '#38a169';
+                    label.textContent = 'USB Scanner: Connected (' + (detail.portInfo || 'Serial') + ')';
+                    label.style.color = '#38a169';
+                    break;
+                case 'reconnecting':
+                    dot.style.background = '#d69e2e';
+                    label.textContent = 'USB Scanner: Reconnecting...';
+                    label.style.color = '#d69e2e';
+                    break;
+                default:
+                    dot.style.background = '#cbd5e0';
+                    label.textContent = 'USB Scanner: Disconnected — connect on Cloud Devices page';
+                    label.style.color = 'var(--muted)';
+            }
+        }
+
+        serial.on('connected', function(d) { updateScannerUI('connected', d); });
+        serial.on('disconnected', function(d) { updateScannerUI('disconnected', d); });
+        serial.on('reconnecting', function() { updateScannerUI('reconnecting'); });
+
+        if (serial.connected) {
+            updateScannerUI('connected', { portInfo: serial._getPortLabel() });
+        } else {
+            updateScannerUI('disconnected', {});
+        }
+    }
+
     // Charts
     var statusCtx = document.getElementById('status-chart');
     var deptCtx = document.getElementById('dept-chart');

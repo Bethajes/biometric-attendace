@@ -1,0 +1,549 @@
+{% extends "landing/base.html" %}
+{% load static %}
+
+{% block title %}SmartAttend — Smart Attendance, HR &amp; Payroll{% endblock %}
+
+{% block content %}
+<main id="main">
+
+    <!-- ============ HERO ============ -->
+    <section class="hero" id="top">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="container hero-grid">
+            <div class="hero-copy">
+                <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> Biometric attendance · HR · Payroll</p>
+                <h1>Attendance, HR &amp; Payroll. <span class="accent">Connected.</span></h1>
+                <p class="hero-sub">
+                    SmartAttend helps businesses automatically track attendance, manage employees, calculate
+                    working hours, and simplify payroll using biometric technology.
+                </p>
+                <div class="hero-actions">
+                    <a class="btn btn-primary btn-lg" href="{% url 'login' %}">Get Started</a>
+                    <a class="btn btn-secondary btn-lg" href="#how-it-works">See How It Works</a>
+                </div>
+                <p class="hero-trust">Built for modern teams that want attendance and payroll to work together.</p>
+            </div>
+
+            <div class="hero-visual" aria-hidden="true">
+                <div class="dash-mock">
+                    <div class="dash-mock-top">
+                        <span class="mock-dot"></span><span class="mock-dot"></span><span class="mock-dot"></span>
+                        <span class="mock-title">SmartAttend · Overview</span>
+                        <span class="mock-live"><span class="status-dot"></span> Live</span>
+                    </div>
+                    <div class="dash-mock-body">
+                        <div class="mock-metrics">
+                            <div class="mock-metric"><span class="mock-metric-label">Present today</span><strong>112</strong></div>
+                            <div class="mock-metric"><span class="mock-metric-label">Late</span><strong>9</strong></div>
+                            <div class="mock-metric"><span class="mock-metric-label">Absent</span><strong>7</strong></div>
+                            <div class="mock-metric"><span class="mock-metric-label">Worked hours</span><strong>842h</strong></div>
+                        </div>
+                        <div class="mock-row">
+                            <div class="mock-chart">
+                                <div class="chart-bar" style="height:34%"></div>
+                                <div class="chart-bar" style="height:52%"></div>
+                                <div class="chart-bar" style="height:44%"></div>
+                                <div class="chart-bar" style="height:68%"></div>
+                                <div class="chart-bar" style="height:58%"></div>
+                                <div class="chart-bar" style="height:82%"></div>
+                                <div class="chart-bar" style="height:74%"></div>
+                            </div>
+                            <div class="mock-activity">
+                                <div class="mock-activity-item"><span class="mock-avatar">MK</span><div><strong>Maya Kim</strong><span>Checked in · 08:52</span></div><span class="mock-badge ok">On time</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">JB</span><div><strong>James Burke</strong><span>Checked in · 09:14</span></div><span class="mock-badge warn">Late</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">AN</span><div><strong>Aisha Nkosi</strong><span>Checked out · 17:03</span></div><span class="mock-badge ok">Done</span></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="scan-flow">
+                    <div class="scan-step">
+                        <span class="scan-icon">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 3a5 5 0 0 1 5 5"/><path d="M12 7a1.5 1.5 0 0 1 1.5 1.5"/>
+                                <path d="M12 3a9 9 0 0 1 9 9"/><path d="M12 7a5 5 0 0 0-5 5"/><path d="M12 12v7"/>
+                                <path d="M9 15a3 3 0 0 0 6 0"/><path d="M12 19a1.5 1.5 0 0 1-1.5-1.5"/><path d="M12 15a1.5 1.5 0 0 1 1.5 1.5"/>
+                            </svg>
+                        </span>
+                        <span class="scan-copy"><strong>Fingerprint Scan</strong><small>Biometric capture</small></span>
+                    </div>
+                    <span class="scan-arrow" aria-hidden="true">→</span>
+                    <div class="scan-step">
+                        <span class="scan-icon ok">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M20 6 9 17l-5-5"/>
+                            </svg>
+                        </span>
+                        <span class="scan-copy"><strong>Employee Verified</strong><small>Identity matched</small></span>
+                    </div>
+                    <span class="scan-arrow" aria-hidden="true">→</span>
+                    <div class="scan-step">
+                        <span class="scan-icon ok">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+                            </svg>
+                        </span>
+                        <span class="scan-copy"><strong>Check In Recorded</strong><small>Synced to payroll</small></span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ PROBLEM ============ -->
+    <section class="section section-soft" id="problem">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">The problem</p>
+                <h2>Stop managing attendance manually.</h2>
+                <p class="section-sub">Paper registers and spreadsheets hide real costs — misrecorded hours, disputed pay, and hours lost every month to manual data entry.</p>
+            </div>
+            <div class="card-grid cols-4">
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="paper" %}</span>
+                    <h3>Paper &amp; spreadsheets</h3>
+                    <p>Attendance scattered across registers and sheets that no one trusts.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="calc" %}</span>
+                    <h3>Manual hour math</h3>
+                    <p>Working hours worked out by hand — slow, repetitive, and error-prone.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="alert" %}</span>
+                    <h3>Payroll errors</h3>
+                    <p>Bad attendance data flows straight into payroll, causing disputes and rework.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="visibility" %}</span>
+                    <h3>No real-time visibility</h3>
+                    <p>No live view of who is present, late, or missing until it is too late.</p>
+                </article>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ SOLUTION ============ -->
+    <section class="section" id="solution">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">The solution</p>
+                <h2>One system. From check-in to payroll.</h2>
+                <p class="section-sub">A single connected workflow replaces the manual chain — every event flows automatically to the next step.</p>
+            </div>
+            <ol class="workflow">
+                <li class="workflow-step">
+                    <span class="workflow-num">1</span>
+                    <div class="workflow-body">
+                        <strong>Employee checks in</strong>
+                        <p>A fingerprint scan at the device captures the moment of arrival.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">2</span>
+                    <div class="workflow-body">
+                        <strong>SmartAttend verifies identity</strong>
+                        <p>The scan is matched against the enrolled employee.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">3</span>
+                    <div class="workflow-body">
+                        <strong>Attendance is recorded</strong>
+                        <p>Check-in and check-out events are stored in real time.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">4</span>
+                    <div class="workflow-body">
+                        <strong>Working hours are calculated</strong>
+                        <p>Actual worked time is computed from the attendance events.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">5</span>
+                    <div class="workflow-body">
+                        <strong>Overtime and lateness are processed</strong>
+                        <p>Late arrivals and overtime are tracked against your rules.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">6</span>
+                    <div class="workflow-body">
+                        <strong>Payroll receives the data</strong>
+                        <p>Clean hours, overtime, bonuses, and penalties feed the payroll run.</p>
+                    </div>
+                </li>
+                <li class="workflow-step">
+                    <span class="workflow-num">7</span>
+                    <div class="workflow-body">
+                        <strong>HR reviews reports</strong>
+                        <p>Dashboards and reports give a clear view of the whole workforce.</p>
+                    </div>
+                </li>
+            </ol>
+        </div>
+    </section>
+
+    <!-- ============ FEATURES ============ -->
+    <section class="section section-soft" id="features">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Features</p>
+                <h2>Everything your workforce needs in one place.</h2>
+                <p class="section-sub">Attendance, scheduling, working hours, and payroll — built to work together.</p>
+            </div>
+            <div class="card-grid cols-3">
+                <article class="card" id="biometric-attendance">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="fingerprint" %}</span>
+                    <h3>Biometric Attendance</h3>
+                    <p>Fingerprint-based employee verification at connected attendance devices.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="calendar" %}</span>
+                    <h3>Smart Scheduling</h3>
+                    <p>Configure working days, working hours, shifts, and schedules per team.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="clock" %}</span>
+                    <h3>Automatic Working Hours</h3>
+                    <p>Calculate actual worked hours directly from attendance events.</p>
+                </article>
+                <article class="card" id="payroll-feature">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="wallet" %}</span>
+                    <h3>Payroll</h3>
+                    <p>Connect attendance data directly to payroll calculations.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="bolt" %}</span>
+                    <h3>Overtime</h3>
+                    <p>Automatically track overtime hours and feed them into payroll.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="chart" %}</span>
+                    <h3>HR Dashboard</h3>
+                    <p>Give HR a clear, real-time overview of the workforce.</p>
+                </article>
+                <article class="card" id="reports-feature">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="doc" %}</span>
+                    <h3>Reports</h3>
+                    <p>Generate useful attendance and payroll reports in a few clicks.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="chip" %}</span>
+                    <h3>Device Management</h3>
+                    <p>Manage connected attendance devices and their activity.</p>
+                </article>
+                <article class="card">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="face" %}</span>
+                    <h3>Face Verification</h3>
+                    <p>Built with facial recognition and biometric verification in mind.</p>
+                </article>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ SOLUTIONS / WORKFLOW ============ -->
+    <section class="section" id="solutions">
+        <div class="container split">
+            <div class="split-copy">
+                <p class="eyebrow">Built around your workflow</p>
+                <h2>One platform for the way you actually work.</h2>
+                <p>
+                    SmartAttend adapts to different organizations with configurable schedules and workforce
+                    management — no matter how your teams are structured.
+                </p>
+                <ul class="check-list">
+                    <li>Offices</li>
+                    <li>Schools</li>
+                    <li>Factories</li>
+                    <li>Hospitals</li>
+                    <li>Retail businesses</li>
+                    <li>Small businesses &amp; growing companies</li>
+                </ul>
+            </div>
+            <div class="split-visual">
+                <div class="solutions-card">
+                    <div class="solutions-row">
+                        <span class="solutions-icon">{% include "landing/partials/icons.html" with icon="building" %}</span>
+                        <div><strong>Flexible schedules</strong><p>Shift-based, flex-time, or fixed working hours per team.</p></div>
+                    </div>
+                    <div class="solutions-row">
+                        <span class="solutions-icon">{% include "landing/partials/icons.html" with icon="users" %}</span>
+                        <div><strong>Workforce management</strong><p>Departments, sites, and roles managed in one place.</p></div>
+                    </div>
+                    <div class="solutions-row">
+                        <span class="solutions-icon">{% include "landing/partials/icons.html" with icon="rule" %}</span>
+                        <div><strong>Your rules, applied</strong><p>Attendance policies, grace periods, and thresholds configured to match.</p></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ HARDWARE ============ -->
+    <section class="section section-dark" id="hardware">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Hardware</p>
+                <h2>Connect your attendance hardware to the cloud.</h2>
+                <p class="section-sub">Physical biometric devices feed attendance straight into the SmartAttend platform.</p>
+            </div>
+            <div class="hw-flow">
+                <div class="hw-node"><span class="hw-icon">{% include "landing/partials/icons.html" with icon="fingerprint" %}</span><strong>Fingerprint Sensor</strong><small>Physical biometric capture</small></div>
+                <span class="hw-link" aria-hidden="true"></span>
+                <div class="hw-node"><span class="hw-icon">{% include "landing/partials/icons.html" with icon="chip" %}</span><strong>Arduino / ESP32</strong><small>On-site edge device</small></div>
+                <span class="hw-link" aria-hidden="true"></span>
+                <div class="hw-node"><span class="hw-icon">{% include "landing/partials/icons.html" with icon="bridge" %}</span><strong>Device Client</strong><small>Syncs scan events securely</small></div>
+                <span class="hw-link" aria-hidden="true"></span>
+                <div class="hw-node"><span class="hw-icon">{% include "landing/partials/icons.html" with icon="cloud" %}</span><strong>SmartAttend Cloud</strong><small>Attendance &amp; payroll engine</small></div>
+                <span class="hw-link" aria-hidden="true"></span>
+                <div class="hw-node"><span class="hw-icon">{% include "landing/partials/icons.html" with icon="chart" %}</span><strong>HR Dashboard</strong><small>Live overview &amp; reports</small></div>
+            </div>
+            <div class="hw-note">
+                <strong>Current prototype:</strong> a fingerprint sensor connected to an Arduino and a device bridge
+                client. Broader device support — including ESP32-based readers and additional biometric hardware —
+                is planned as the next milestone.
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ PAYROLL ============ -->
+    <section class="section" id="payroll">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Payroll</p>
+                <h2>From a fingerprint to a payslip.</h2>
+                <p class="section-sub">Attendance becomes the foundation of payroll — accurate hours drive accurate pay.</p>
+            </div>
+            <div class="payroll-flow">
+                <div class="pay-node"><span>Attendance</span></div>
+                <span class="pay-arrow" aria-hidden="true">→</span>
+                <div class="pay-node"><span>Worked Hours</span></div>
+                <span class="pay-arrow" aria-hidden="true">→</span>
+                <div class="pay-node"><span>Overtime</span></div>
+                <span class="pay-arrow" aria-hidden="true">→</span>
+                <div class="pay-node"><span>Bonuses / Penalties</span></div>
+                <span class="pay-arrow" aria-hidden="true">→</span>
+                <div class="pay-node pay-node-accent"><span>Payroll</span></div>
+                <span class="pay-arrow" aria-hidden="true">→</span>
+                <div class="pay-node"><span>Payslip</span></div>
+            </div>
+            <div class="payroll-copy">
+                <p>
+                    Attendance data can become the foundation for payroll calculations. Worked hours, overtime,
+                    bonuses, and penalties are aggregated into each payroll period, giving payroll teams a
+                    defensible, auditable basis for every payslip.
+                </p>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ DASHBOARD PREVIEW ============ -->
+    <section class="section section-soft" id="dashboard-preview">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Product preview</p>
+                <h2>A dashboard built for HR teams.</h2>
+                <p class="section-sub">Real-time metrics, live attendance activity, and payroll-ready data — interface example shown.</p>
+            </div>
+            <div class="preview-frame">
+                <div class="preview-top">
+                    <span class="mock-dot"></span><span class="mock-dot"></span><span class="mock-dot"></span>
+                    <span class="mock-title">app.smartattend.com/dashboard</span>
+                </div>
+                <div class="preview-body">
+                    <div class="preview-metrics">
+                        <div class="preview-metric"><span>Total Employees</span><strong>128</strong><small>Active workforce</small></div>
+                        <div class="preview-metric ok"><span>Present</span><strong>112</strong><small>Checked in today</small></div>
+                        <div class="preview-metric warn"><span>Late</span><strong>9</strong><small>After grace period</small></div>
+                        <div class="preview-metric danger"><span>Absent</span><strong>7</strong><small>No check-in</small></div>
+                        <div class="preview-metric"><span>Total Hours</span><strong>842</strong><small>Worked this week</small></div>
+                        <div class="preview-metric accent"><span>Overtime</span><strong>36h</strong><small>This week</small></div>
+                    </div>
+                    <div class="preview-grid">
+                        <div class="preview-panel">
+                            <h4>Attendance activity</h4>
+                            <div class="preview-chart">
+                                <div class="chart-bar" style="height:40%"></div>
+                                <div class="chart-bar" style="height:60%"></div>
+                                <div class="chart-bar" style="height:48%"></div>
+                                <div class="chart-bar" style="height:75%"></div>
+                                <div class="chart-bar" style="height:66%"></div>
+                                <div class="chart-bar" style="height:90%"></div>
+                                <div class="chart-bar" style="height:80%"></div>
+                            </div>
+                        </div>
+                        <div class="preview-panel">
+                            <h4>Live check-ins</h4>
+                            <div class="mock-activity">
+                                <div class="mock-activity-item"><span class="mock-avatar">MK</span><div><strong>Maya Kim</strong><span>Engineering · 08:52</span></div><span class="mock-badge ok">On time</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">JB</span><div><strong>James Burke</strong><span>Operations · 09:14</span></div><span class="mock-badge warn">Late</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">AN</span><div><strong>Aisha Nkosi</strong><span>Finance · 08:41</span></div><span class="mock-badge ok">On time</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">DP</span><div><strong>Daniel Park</strong><span>Sales · 09:27</span></div><span class="mock-badge warn">Late</span></div>
+                                <div class="mock-activity-item"><span class="mock-avatar">SR</span><div><strong>Sarah Reyes</strong><span>Design · 08:58</span></div><span class="mock-badge ok">On time</span></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <p class="preview-note">Interface example — not real company data.</p>
+        </div>
+    </section>
+
+    <!-- ============ SECURITY ============ -->
+    <section class="section" id="security">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Security</p>
+                <h2>Attendance and payroll data are sensitive. We treat them that way.</h2>
+                <p class="section-sub">SmartAttend is designed around controlled access and clear separation of data.</p>
+            </div>
+            <div class="card-grid cols-5">
+                <article class="card card-tight">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="lock" %}</span>
+                    <h3>Secure authentication</h3>
+                    <p>Standard, secure sign-in for every user.</p>
+                </article>
+                <article class="card card-tight">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="role" %}</span>
+                    <h3>Role-based access</h3>
+                    <p>People see only what their role allows.</p>
+                </article>
+                <article class="card card-tight">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="org" %}</span>
+                    <h3>Data separation</h3>
+                    <p>Organization-level separation of all data.</p>
+                </article>
+                <article class="card card-tight">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="api" %}</span>
+                    <h3>Secure API</h3>
+                    <p>Controlled, authenticated API communication.</p>
+                </article>
+                <article class="card card-tight">
+                    <span class="card-icon">{% include "landing/partials/icons.html" with icon="device" %}</span>
+                    <h3>Controlled device access</h3>
+                    <p>Devices authenticate before sending events.</p>
+                </article>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ HOW IT WORKS ============ -->
+    <section class="section section-soft" id="how-it-works">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">How it works</p>
+                <h2>Live in four steps.</h2>
+                <p class="section-sub">From setup to a running attendance and payroll system — fast and simple.</p>
+            </div>
+            <ol class="steps">
+                <li class="step">
+                    <span class="step-num">01</span>
+                    <h3>Set up your organization</h3>
+                    <p>Create your workspace, add departments, and configure schedules and policies.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">02</span>
+                    <h3>Connect your attendance device</h3>
+                    <p>Link your biometric hardware so scan events flow into the cloud.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">03</span>
+                    <h3>Employees check in</h3>
+                    <p>Each fingerprint scan verifies the employee and records the event.</p>
+                </li>
+                <li class="step">
+                    <span class="step-num">04</span>
+                    <h3>SmartAttend handles the rest</h3>
+                    <p>Working hours, overtime, and payroll data are processed automatically.</p>
+                </li>
+            </ol>
+        </div>
+    </section>
+
+    <!-- ============ PRICING ============ -->
+    <section class="section" id="pricing">
+        <div class="container">
+            <div class="section-head">
+                <p class="eyebrow">Pricing</p>
+                <h2>Simple plans for every size of team.</h2>
+                <p class="section-sub">Start small and scale as your workforce grows. No hidden setup fees.</p>
+            </div>
+            <div class="card-grid cols-3">
+                <article class="card price-card">
+                    <h3>Starter</h3>
+                    <p class="price"><span class="price-cur">$</span>49<small>/month</small></p>
+                    <p class="price-note">For small teams getting off spreadsheets.</p>
+                    <ul class="price-list">
+                        <li>Up to 25 employees</li>
+                        <li>Biometric attendance</li>
+                        <li>Basic schedules &amp; working hours</li>
+                        <li>Standard reports</li>
+                    </ul>
+                    <a class="btn btn-secondary" href="{% url 'login' %}">Get Started</a>
+                </article>
+                <article class="card price-card price-featured">
+                    <span class="price-tag">Most popular</span>
+                    <h3>Business</h3>
+                    <p class="price"><span class="price-cur">$</span>99<small>/month</small></p>
+                    <p class="price-note">For growing companies that need the full workflow.</p>
+                    <ul class="price-list">
+                        <li>Up to 200 employees</li>
+                        <li>Everything in Starter</li>
+                        <li>Overtime &amp; late tracking</li>
+                        <li>Payroll-ready data</li>
+                        <li>Advanced reports &amp; exports</li>
+                    </ul>
+                    <a class="btn btn-primary" href="{% url 'login' %}">Get Started</a>
+                </article>
+                <article class="card price-card">
+                    <h3>Enterprise</h3>
+                    <p class="price">Custom</p>
+                    <p class="price-note">For multi-site and multi-organization teams.</p>
+                    <ul class="price-list">
+                        <li>Unlimited employees</li>
+                        <li>Multiple organizations</li>
+                        <li>Device fleet management</li>
+                        <li>Dedicated support</li>
+                    </ul>
+                    <a class="btn btn-secondary" href="#contact">Contact Us</a>
+                </article>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ ABOUT ============ -->
+    <section class="section section-soft" id="about">
+        <div class="container about-wrap">
+            <p class="eyebrow">About SmartAttend</p>
+            <h2>An integrated workforce management platform.</h2>
+            <p class="about-copy">
+                SmartAttend is not just a fingerprint attendance system. It is an integrated workforce management
+                platform that connects attendance, HR, working hours, and payroll. The fingerprint device is the
+                input — the real product is the software platform that turns every scan into clean, payroll-ready data.
+            </p>
+            <div class="about-points">
+                <div><strong>Device in, data out</strong><p>Physical attendance flows into the platform automatically.</p></div>
+                <div><strong>Rules that fit you</strong><p>Schedules, policies, and overtime rules configured to match how you work.</p></div>
+                <div><strong>Payroll-ready</strong><p>Clean, auditable attendance data your payroll team can rely on.</p></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ============ FINAL CTA ============ -->
+    <section class="section cta" id="contact">
+        <div class="cta-inner">
+            <p class="eyebrow eyebrow-light">Get started</p>
+            <h2>Build a smarter workplace.</h2>
+            <p>Bring attendance, workforce management, and payroll into one system.</p>
+            <div class="hero-actions">
+                <a class="btn btn-primary btn-lg" href="{% url 'login' %}">Get Started</a>
+                <a class="btn btn-ghost-light btn-lg" href="mailto:hello@smartattend.app">Contact Us</a>
+            </div>
+        </div>
+    </section>
+
+</main>
+{% endblock %}

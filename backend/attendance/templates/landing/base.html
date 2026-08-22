@@ -1,0 +1,35 @@
+{% load static %}{% url 'login' as login_url %}
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}SmartAttend — Smart Attendance, HR &amp; Payroll{% endblock %}</title>
+    <meta name="description" content="{% block meta_description %}SmartAttend is an integrated workforce management platform that connects biometric attendance devices, HR, working hours, and payroll in one system.{% endblock %}">
+    <meta name="robots" content="index, follow">
+
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="SmartAttend">
+    <meta property="og:title" content="{% block og_title %}SmartAttend — Smart Attendance, HR &amp; Payroll{% endblock %}">
+    <meta property="og:description" content="{% block og_description %}Connect biometric attendance devices to an integrated workforce management platform. Attendance, working hours, HR, and payroll — connected.{% endblock %}">
+    <meta property="og:url" content="{{ request.build_absolute_uri }}">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="SmartAttend — Smart Attendance, HR &amp; Payroll">
+    <meta name="twitter:description" content="Biometric attendance connected to HR and payroll. One integrated workforce management platform.">
+
+    <link rel="canonical" href="{{ request.build_absolute_uri }}">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{% static 'attendance/css/landing.css' %}">
+    {% block extra_head %}{% endblock %}
+</head>
+<body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    {% include "landing/partials/navbar.html" %}
+    {% block content %}{% endblock %}
+    {% include "landing/partials/footer.html" %}
+    <script src="{% static 'attendance/js/landing.js' %}"></script>
+    {% block extra_js %}{% endblock %}
+</body>
+</html>

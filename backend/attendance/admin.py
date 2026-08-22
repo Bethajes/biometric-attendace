@@ -11,6 +11,7 @@ from .models import (
     AttendancePolicy,
     AttendanceRecord,
     AuditLog,
+    BiometricScanEvent,
     BiometricDevice,
     DeviceCommand,
     DeviceEvent,
@@ -65,6 +66,23 @@ class AttendanceLogAdmin(admin.ModelAdmin):
     search_fields = ('employee__first_name', 'employee__last_name', 'employee__organization_id')
     autocomplete_fields = ('employee', 'device')
     readonly_fields = ('timestamp',)
+    list_per_page = 25
+
+
+@admin.register(BiometricScanEvent)
+class BiometricScanEventAdmin(admin.ModelAdmin):
+    list_display = ('id', 'fingerprint_id', 'employee', 'device', 'event_type', 'processed', 'timestamp', 'created_at')
+    list_filter = ('event_type', 'processed', 'timestamp', 'device')
+    search_fields = (
+        'fingerprint_id',
+        'employee__first_name',
+        'employee__last_name',
+        'employee__organization_id',
+        'device__device_id',
+        'device__name',
+    )
+    autocomplete_fields = ('employee', 'device', 'attendance_log')
+    readonly_fields = ('created_at',)
     list_per_page = 25
 
 
@@ -398,15 +416,18 @@ class EmployeeAdmin(admin.ModelAdmin):
 
 @admin.register(BiometricDevice)
 class BiometricDeviceAdmin(admin.ModelAdmin):
-    list_display = ('name', 'device_id', 'device_type', 'mode', 'status', 'template_count', 'firmware_version', 'last_seen_at', 'is_active')
-    list_filter = ('device_type', 'mode', 'status', 'is_active')
-    search_fields = ('device_id', 'name', 'firmware_version')
-    readonly_fields = ('created_at', 'updated_at', 'last_seen_at')
+    list_display = ('name', 'device_id', 'organization', 'device_type', 'mode', 'status', 'template_count', 'firmware_version', 'client_version', 'last_seen_at', 'is_active')
+    list_filter = ('device_type', 'mode', 'status', 'is_active', 'organization')
+    search_fields = ('device_id', 'name', 'firmware_version', 'client_version', 'location')
+    readonly_fields = ('created_at', 'updated_at', 'last_seen_at', 'pairing_code', 'pairing_code_expires_at', 'pairing_code_used', 'api_key')
     fieldsets = (
-        ('Device Info', {'fields': ('device_id', 'name', 'device_type', 'is_active')}),
+        ('Organization', {'fields': ('organization',)}),
+        ('Device Info', {'fields': ('device_id', 'name', 'location', 'device_type', 'is_active')}),
         ('Connection', {'fields': ('serial_port', 'baudrate', 'ip_address', 'mac_address')}),
         ('Location', {'fields': ('office_location', 'building_name', 'floor_number', 'assigned_branch')}),
-        ('Status', {'fields': ('mode', 'status', 'firmware_version', 'template_count', 'last_seen_at', 'last_error')}),
+        ('Status', {'fields': ('mode', 'status', 'firmware_version', 'client_version', 'template_count', 'last_seen_at', 'last_error')}),
+        ('Pairing', {'fields': ('pairing_code', 'pairing_code_expires_at', 'pairing_code_used'), 'classes': ('collapse',)}),
+        ('Authentication', {'fields': ('api_key',), 'classes': ('collapse',)}),
         ('Health', {'fields': ('health_check_interval', 'last_health_check')}),
         ('Metadata', {'fields': ('created_at', 'updated_at'), 'classes': ('collapse',)}),
     )

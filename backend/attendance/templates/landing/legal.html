@@ -1,0 +1,91 @@
+{% extends "landing/base.html" %}
+{% load static %}
+
+{% block title %}Privacy &amp; Terms — SmartAttend{% endblock %}
+
+{% block meta_description %}SmartAttend privacy policy and terms of service.{% endblock %}
+
+{% block content %}
+<main id="main" class="legal">
+    <div class="container legal-wrap">
+        <nav class="legal-nav" aria-label="Legal sections">
+            <a href="#privacy">Privacy</a>
+            <a href="#terms">Terms</a>
+        </nav>
+
+        <section id="privacy" class="legal-section">
+            <h1>Privacy Policy</h1>
+            <p class="legal-updated">Last updated: August 2026</p>
+            <p>
+                SmartAttend processes employee attendance, working-hour, and payroll data for the organizations
+                that use the platform. This policy describes the principles we follow.
+            </p>
+            <h2>What we process</h2>
+            <p>
+                Data collected and processed through the platform includes employee records, attendance events
+                captured by connected biometric devices, working hours, leave, and payroll-related data. Biometric
+                scan events are handled for the purpose of employee verification.
+            </p>
+            <h2>How data is separated</h2>
+            <p>
+                Organization data is kept separate. Access is controlled by role-based permissions so users only
+                see the information they are authorized to view within their organization.
+            </p>
+            <h2>Security</h2>
+            <p>
+                We apply standard security practices for a web application handling sensitive workforce data,
+                including secure authentication, controlled API access, and limited device access. We do not make
+                third-party security certification claims.
+            </p>
+            <h2>Retention</h2>
+            <p>
+                Data is retained as needed to operate the platform and to support legitimate HR and payroll
+                record-keeping requirements. Contact us to understand retention for your organization.
+            </p>
+            <h2>Contact</h2>
+            <p>
+                Questions about this policy can be sent to <a href="mailto:hello@smartattend.app">hello@smartattend.app</a>.
+            </p>
+        </section>
+
+        <section id="terms" class="legal-section">
+            <h1>Terms of Service</h1>
+            <p class="legal-updated">Last updated: August 2026</p>
+            <p>
+                These terms govern the use of the SmartAttend workforce management platform.
+            </p>
+            <h2>Use of the service</h2>
+            <p>
+                Organizations may use SmartAttend to manage attendance, working hours, HR administration, and
+                payroll data. You are responsible for the accuracy of the data you enter and for configuring the
+                platform in a way that matches your organization's rules.
+            </p>
+            <h2>Accounts and access</h2>
+            <p>
+                Accounts are provided to authorized users. Keep credentials secure. Access to data is governed by
+                role-based permissions within your organization.
+            </p>
+            <h2>Hardware and devices</h2>
+            <p>
+                Attendance devices connect to the platform through supported interfaces. Supported hardware is
+                limited to what the current platform build supports; other hardware integration is planned and not
+                guaranteed.
+            </p>
+            <h2>Payroll</h2>
+            <p>
+                SmartAttend provides attendance data that can be used as input to payroll calculations. You remain
+                responsible for reviewing and approving payroll outcomes.
+            </p>
+            <h2>Limitation of liability</h2>
+            <p>
+                To the maximum extent permitted by law, SmartAttend is provided as-is and liability is limited to
+                the extent permitted for a service of this type.
+            </p>
+            <h2>Contact</h2>
+            <p>
+                Questions about these terms can be sent to <a href="mailto:hello@smartattend.app">hello@smartattend.app</a>.
+            </p>
+        </section>
+    </div>
+</main>
+{% endblock %}
