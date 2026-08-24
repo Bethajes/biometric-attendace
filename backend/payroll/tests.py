@@ -1,4 +1,5 @@
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -9,6 +10,7 @@ from organizations.models import Company, Department
 from payroll.models import (
     AttendanceDeductionPolicy,
     ContributionRule,
+    Deduction,
     LeavePayrollImpact,
     OvertimeRule,
     OvertimeRuleSet,
@@ -300,3 +302,135 @@ class PayrollEngineErrorTests(TestCase):
         )
         result = PayrollEngine().calculate_employee(period, employee)
         self.assertIsNone(result)
+
+
+class DailyWageRegressionTests(TestCase):
+    """Regression coverage for the reported payroll defects:
+
+    1. Scan days produced thousands of ETB in overtime from blanket
+       weekend/holiday conversion of all worked minutes.
+    2. Transparent daily wage: H = M / 173.33, earnings = hours × H.
+    3. Deductions wiped out gross pay (NET = 0.00 ETB).
+    """
+
+    def setUp(self):
+        create_ethiopian_defaults()
+        self.company = Company.objects.create(name='Wage Co', slug='wage-co', default_currency='ETB')
+        self.dept = Department.objects.create(company=self.company, name='Ops', code='OPS')
+        self.employee = Employee.objects.create(
+            organization_id='E100', first_name='Selam', last_name='Bekele',
+            job_title='Analyst', department=self.dept,
+        )
+        self.profile = SalaryProfile.objects.create(
+            employee=self.employee,
+            basic_salary=Decimal('54000'),
+            monthly_salary=Decimal('54000'),
+            gross_salary=Decimal('54000'),
+            expected_daily_hours=Decimal('8'),
+            currency='ETB',
+        )
+        self.period = PayrollPeriod.objects.create(
+            name='July 2026', year=2026, month=7,
+            start_date=date(2026, 7, 1), end_date=date(2026, 7, 31),
+            company=self.company,
+        )
+
+    def _scan_day(self, worked_minutes, day=None, overtime_minutes=0):
+        d = day or date(2026, 7, 20)  # Monday
+        AttendanceRecord.objects.create(
+            employee=self.employee, date=d,
+            status='PRESENT' if worked_minutes > 0 else 'ABSENT',
+            worked_minutes=worked_minutes,
+            overtime_minutes=overtime_minutes,
+            first_check_in=timezone.make_aware(datetime(d.year, d.month, d.day, 8, 0)),
+        )
+
+    def test_hourly_rate_is_monthly_divided_by_17333(self):
+        rate = PayrollEngine()._resolve_hourly_rate(self.profile)
+        expected = (Decimal('54000') / Decimal('173.33')).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+        self.assertEqual(rate, expected)  # ≈ 311.5489 ETB/hr
+
+    def test_one_minute_scan_day_earns_minutes_not_thousands(self):
+        self._scan_day(1)
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertEqual(payroll.overtime_hours, Decimal('0'))
+        self.assertEqual(payroll.total_overtime, Decimal('0.00'))
+        # 1 min → 0.02h × 311.5489 = 6.23 ETB, not thousands.
+        self.assertEqual(payroll.gross_salary, Decimal('6.23'))
+        self.assertGreater(payroll.net_salary, Decimal('0'))
+
+    def test_missing_hours_are_not_deducted_on_top_of_prorated_pay(self):
+        self._scan_day(480)
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertFalse(payroll.items.filter(code='MISSING_HOURS').exists())
+        self.assertGreater(payroll.net_salary, Decimal('0'))
+
+    def test_full_day_pays_regular_time_with_no_overtime(self):
+        self._scan_day(480)
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        rate = PayrollEngine()._resolve_hourly_rate(self.profile)
+        expected_basic = (Decimal('8.00') * rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        self.assertEqual(payroll.basic_salary, expected_basic)
+        self.assertEqual(payroll.total_overtime, Decimal('0.00'))
+
+    def test_overtime_paid_only_for_time_beyond_eight_hours(self):
+        self._scan_day(540, overtime_minutes=60)  # 9h day → 1h OT
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        rate = PayrollEngine()._resolve_hourly_rate(self.profile)
+        expected_ot = (rate * Decimal('1.00') * Decimal('1.50')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        self.assertEqual(payroll.total_overtime, expected_ot)
+
+    def test_exempt_profile_earns_no_overtime_pay(self):
+        # Exempt (overtime-ineligible) employees may still accrue OT hours,
+        # but the payroll engine must not convert them into extra pay.
+        self.profile.overtime_eligible = False
+        self.profile.save(update_fields=['overtime_eligible'])
+
+        self._scan_day(540, overtime_minutes=60)  # would be 1h OT if eligible
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertEqual(payroll.total_overtime, Decimal('0.00'))
+        self.assertEqual(payroll.overtime_hours, Decimal('0'))
+        self.assertFalse(payroll.items.filter(code__startswith='OT_').exists())
+
+    def test_penalty_exceeding_earnings_zeros_net_but_never_negates_it(self):
+        self._scan_day(480)
+        Deduction.objects.create(
+            employee=self.employee,
+            deduction_type=Deduction.DeductionType.UNAUTHORIZED_ABSENCE,
+            reason='Unexcused absence',
+            amount=Decimal('80000'),
+            status=Deduction.Status.APPROVED,
+            deduction_date=date(2026, 7, 21),
+        )
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertEqual(payroll.net_salary, Decimal('0.00'))
+
+    def test_large_non_penalty_deduction_capped_at_remaining_net(self):
+        self._scan_day(480)
+        Deduction.objects.create(
+            employee=self.employee,
+            deduction_type=Deduction.DeductionType.LOAN_DEDUCTION,
+            reason='Salary advance recovery',
+            amount=Decimal('80000'),
+            status=Deduction.Status.APPROVED,
+            deduction_date=date(2026, 7, 21),
+        )
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertGreaterEqual(payroll.net_salary, Decimal('0'))
+        self.assertLessEqual(payroll.net_salary, payroll.gross_salary)
+
+    def test_weekend_scan_day_counts_regular_time_first(self):
+        # Legacy record on a weekend with no engine-classified OT:
+        # only time beyond 8h may become overtime (was: all minutes at 2x).
+        self._scan_day(480, day=date(2026, 7, 19))  # Sunday
+        payroll = PayrollEngine().calculate_employee(self.period, self.employee)
+
+        self.assertEqual(payroll.total_overtime, Decimal('0.00'))
+        self.assertGreater(payroll.net_salary, Decimal('0'))

@@ -1,19 +1,30 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { getEmployee } from '../api/employees.js';
-import { listAttendanceRecords } from '../api/attendance.js';
-import { Card, DataTable, EmptyState, Spinner } from '../components/common/ui.jsx';
+import { EmptyState, Spinner } from '../components/common/ui.jsx';
 import StatusBadge from '../components/common/StatusBadge.jsx';
+import OverviewTab from '../components/employee/OverviewTab.jsx';
+import WorkPayTab from '../components/employee/WorkPayTab.jsx';
+import AttendanceTab from '../components/employee/AttendanceTab.jsx';
+import PayrollTab from '../components/employee/PayrollTab.jsx';
+
+const TABS = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'workpay', label: 'Work & Pay' },
+  { key: 'attendance', label: 'Attendance' },
+  { key: 'payroll', label: 'Payroll' },
+];
 
 export default function EmployeeDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [employee, setEmployee] = useState(null);
-  const [records, setRecords] = useState([]);
   const [error, setError] = useState(null);
+  const [tab, setTab] = useState('overview');
 
   useEffect(() => {
     let cancelled = false;
+    setEmployee(null);
     getEmployee(id)
       .then((data) => {
         if (cancelled) return;
@@ -28,20 +39,6 @@ export default function EmployeeDetailPage() {
     };
   }, [id]);
 
-  useEffect(() => {
-    if (!employee) return undefined;
-    let cancelled = false;
-    // Filter records by this employee's code via the search endpoint.
-    listAttendanceRecords({ q: employee.organization_id })
-      .then((data) => {
-        if (!cancelled) setRecords(data.results.filter((row) => row.employee === Number(id)).slice(0, 10));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [employee, id]);
-
   if (error) {
     return (
       <EmptyState
@@ -52,21 +49,6 @@ export default function EmployeeDetailPage() {
     );
   }
   if (!employee) return <Spinner />;
-
-  const fields = [
-    ['Code', employee.organization_id],
-    ['Email', employee.email],
-    ['Phone', employee.phone],
-    ['Department', employee.department_name],
-    ['Team', employee.team_name],
-    ['Manager', employee.manager_name],
-    ['Job Title', employee.job_title],
-    ['Employment Type', employee.employment_type],
-    ['Status', employee.employment_status],
-    ['Hire Date', employee.hire_date],
-    ['Office Location', employee.office_location],
-    ['Weekly Hours', employee.expected_weekly_hours],
-  ];
 
   return (
     <>
@@ -84,33 +66,25 @@ export default function EmployeeDetailPage() {
         )}
       </div>
 
-      <div className="grid-2">
-        <Card title="Profile">
-          <div className="form-grid">
-            {fields.map(([label, value]) => (
-              <div key={label}>
-                <p className="stat-label">{label}</p>
-                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{value || '—'}</p>
-              </div>
-            ))}
-          </div>
-        </Card>
+      <nav className="tabs" role="tablist" aria-label="Employee sections">
+        {TABS.map(({ key, label }) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={`tab-btn ${tab === key ? 'active' : ''}`}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
 
-        <Card title="Recent Attendance" subtitle="Latest computed days for this employee.">
-          <DataTable
-            keyField="id"
-            rows={records}
-            columns={[
-              { key: 'date', header: 'Date' },
-              { key: 'status', header: 'Status', render: (row) => <StatusBadge value={row.status} /> },
-              { key: 'first_check_in', header: 'In', render: (row) => (row.first_check_in ? new Date(row.first_check_in).toLocaleTimeString() : '—') },
-              { key: 'last_check_out', header: 'Out', render: (row) => (row.last_check_out ? new Date(row.last_check_out).toLocaleTimeString() : '—') },
-              { key: 'worked_minutes', header: 'Worked (m)', render: (row) => row.worked_minutes ?? '—' },
-            ]}
-            empty={<EmptyState title="No attendance yet" message="Records appear after the first scan." />}
-          />
-        </Card>
-      </div>
+      {tab === 'overview' && <OverviewTab employee={employee} />}
+      {tab === 'workpay' && <WorkPayTab employee={employee} />}
+      {tab === 'attendance' && <AttendanceTab employee={employee} />}
+      {tab === 'payroll' && <PayrollTab employee={employee} />}
     </>
   );
 }

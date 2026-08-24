@@ -28,6 +28,10 @@ from payroll.services.time_tracking import TimeTrackingEngine, minutes_to_hours
 TWOPLACES = Decimal('0.01')
 ZERO = Decimal('0.00')
 
+# Ethiopian standard: 173.33 working hours per month (40h/week × 52/12).
+# Hourly rate H = Monthly Salary / 173.33 unless the profile overrides it.
+STANDARD_MONTHLY_HOURS = Decimal('173.33')
+
 
 class PayrollEngineError(Exception):
     pass
@@ -105,7 +109,10 @@ class PayrollEngine:
         hourly_rate = self._resolve_hourly_rate(profile)
         daily_rate = self._resolve_daily_rate(profile, hourly_rate)
         basic_salary = self._resolve_basic(profile)
-        attendance_salary = self._calculate_attendance_salary(basic_salary, time_summary)
+        # Transparent daily wage mode: earnings strictly follow worked time,
+        # so unworked time must not be deducted a second time.
+        salary_derived_from_worked_hours = True
+        attendance_salary = self._calculate_attendance_salary(basic_salary, time_summary, hourly_rate)
 
         items = []
         sort_order = 0
@@ -185,7 +192,12 @@ class PayrollEngine:
         attendance_deduction = ZERO
         if profile.apply_attendance_deductions:
             attendance_deduction = self._calculate_attendance_deductions(
-                profile, time_summary, hourly_rate, daily_rate, add_item,
+                profile,
+                time_summary,
+                hourly_rate,
+                daily_rate,
+                add_item,
+                salary_derived_from_worked_hours=salary_derived_from_worked_hours,
             )
 
         total_company_deductions = ZERO
@@ -213,7 +225,10 @@ class PayrollEngine:
 
         unpaid_leave_deduction = ZERO
         policy = self._resolve_deduction_policy(profile)
-        if policy and policy.unpaid_leave_deducts and time_summary.unpaid_leave_days > 0:
+        if (
+            policy and policy.unpaid_leave_deducts and time_summary.unpaid_leave_days > 0
+            and not salary_derived_from_worked_hours
+        ):
             unpaid_leave_deduction = (daily_rate * time_summary.unpaid_leave_days).quantize(TWOPLACES)
             if unpaid_leave_deduction > 0:
                 attendance_deduction += unpaid_leave_deduction
@@ -287,7 +302,16 @@ class PayrollEngine:
                 total_gov += contrib.amount
         total_gov = total_gov.quantize(TWOPLACES)
 
-        net = (gross - total_gov - total_company_deductions - attendance_deduction).quantize(TWOPLACES)
+        # Deduction cap: government deductions are computed strictly on earned
+        # gross; internal (company + attendance) deductions are capped at what
+        # remains after tax/pension and penalties so net pay can only reach
+        # zero when unexcused-absence penalties exceed total earnings.
+        company_non_penalty = max(ZERO, total_company_deductions - total_penalties)
+        available = max(ZERO, gross - total_gov - total_penalties)
+        internal_due = company_non_penalty + attendance_deduction
+        internal_applied = min(internal_due, available)
+
+        net = (gross - total_gov - total_penalties - internal_applied).quantize(TWOPLACES)
         if net < 0:
             net = ZERO
 
@@ -325,6 +349,7 @@ class PayrollEngine:
         payroll.calculation_notes = (
             f'Time: worked={time_summary.worked_hours}h expected={time_summary.expected_hours}h '
             f'missing={time_summary.missing_hours}h OT={ot_hours}h '
+            f'hourly_rate={hourly_rate} daily_earnings=worked_hours×rate '
             f'attendance_salary={attendance_salary_field}'
         )
         payroll.calculated_at = timezone.now()
@@ -350,18 +375,21 @@ class PayrollEngine:
             return profile.monthly_salary
         return profile.gross_salary
 
-    def _calculate_attendance_salary(self, basic_salary, time_summary):
-        if time_summary.expected_hours <= 0:
-            return basic_salary.quantize(TWOPLACES)
-        ratio = (time_summary.worked_hours / time_summary.expected_hours)
-        return (basic_salary * ratio).quantize(TWOPLACES, rounding=ROUND_HALF_UP)
+    def _calculate_attendance_salary(self, basic_salary, time_summary, hourly_rate):
+        """Transparent daily wage earnings.
+
+        Earnings track actual worked time: (worked_minutes / 60) × H, where
+        H = monthly salary / 173.33. Equivalent to ratio proration when the
+        profile's expected hours match the standard divisor.
+        """
+        return (time_summary.worked_hours * hourly_rate).quantize(TWOPLACES, rounding=ROUND_HALF_UP)
 
     def _resolve_hourly_rate(self, profile):
         if profile.hourly_rate and profile.hourly_rate > 0:
             return profile.hourly_rate
-        expected = profile.expected_monthly_hours or Decimal('160')
+        expected = profile.expected_monthly_hours or STANDARD_MONTHLY_HOURS
         if expected <= 0:
-            expected = Decimal('160')
+            expected = STANDARD_MONTHLY_HOURS
         basic = self._resolve_basic(profile)
         return (basic / expected).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
 
@@ -447,10 +475,25 @@ class PayrollEngine:
             })
         return lines, total_amount, total_hours.quantize(TWOPLACES).quantize(TWOPLACES)
 
-    def _calculate_attendance_deductions(self, profile, time_summary, hourly_rate, daily_rate, add_item):
+    def _calculate_attendance_deductions(
+        self,
+        profile,
+        time_summary,
+        hourly_rate,
+        daily_rate,
+        add_item,
+        salary_derived_from_worked_hours=False,
+    ):
+        """Attendance-driven deductions (penalties, unpaid time).
+
+        salary_derived_from_worked_hours: when earnings already prorate to
+        actual worked hours, missing hours are already unpaid — deducting
+        them again would wipe out gross pay (double count). Only late/early
+        and absence penalties apply in that mode.
+        """
         policy = self._resolve_deduction_policy(profile)
         if not policy:
-            if time_summary.missing_hours <= 0:
+            if salary_derived_from_worked_hours or time_summary.missing_hours <= 0:
                 return ZERO
             amount = (hourly_rate * time_summary.missing_hours).quantize(TWOPLACES)
             add_item(
@@ -465,7 +508,7 @@ class PayrollEngine:
         total = ZERO
         rate = hourly_rate
         if policy.missing_hour_rate_source == 'GROSS_DIV_EXPECTED':
-            expected = profile.expected_monthly_hours or Decimal('160')
+            expected = profile.expected_monthly_hours or STANDARD_MONTHLY_HOURS
             rate = (profile.gross_salary / expected) if expected else hourly_rate
         elif policy.missing_hour_rate_source == 'HOURLY_RATE':
             rate = hourly_rate
@@ -473,7 +516,9 @@ class PayrollEngine:
         grace_hours = minutes_to_hours(policy.grace_missing_minutes)
         missing = max(ZERO, time_summary.missing_hours - grace_hours)
 
-        if policy.deduct_missing_hours and missing > 0:
+        # Unpaid time is already excluded from earnings when salary derives
+        # from worked hours; only charge MISSING_HOURS on fixed-salary runs.
+        if policy.deduct_missing_hours and missing > 0 and not salary_derived_from_worked_hours:
             amount = (rate * missing).quantize(TWOPLACES, rounding=ROUND_HALF_UP)
             total += amount
             add_item(
@@ -508,7 +553,9 @@ class PayrollEngine:
                 rate=policy.early_leave_deduction_per_minute, amount=amount,
             )
 
-        if time_summary.absent_days > 0 and policy.absent_day_deduction_rate > 0:
+        if time_summary.absent_days > 0 and policy.absent_day_deduction_rate > 0 and not salary_derived_from_worked_hours:
+            # Days not worked already earn nothing when salary derives from
+            # worked hours; an absence surcharge would exceed earned gross.
             amount = (daily_rate * time_summary.absent_days * policy.absent_day_deduction_rate).quantize(TWOPLACES)
             total += amount
             add_item(
@@ -596,7 +643,8 @@ class PayrollEngine:
         hourly_rate = self._resolve_hourly_rate(profile)
         daily_rate = self._resolve_daily_rate(profile, hourly_rate)
         basic_salary = self._resolve_basic(profile)
-        attendance_salary_field = self._calculate_attendance_salary(basic_salary, time_summary)
+        salary_derived_from_worked_hours = True
+        attendance_salary_field = self._calculate_attendance_salary(basic_salary, time_summary, hourly_rate)
 
         total_allowances = ZERO
         taxable_allowances = ZERO
@@ -632,11 +680,18 @@ class PayrollEngine:
         attendance_deduction = ZERO
         if profile.apply_attendance_deductions:
             attendance_deduction = self._calculate_attendance_deductions(
-                profile, time_summary, hourly_rate, daily_rate,
+                profile,
+                time_summary,
+                hourly_rate,
+                daily_rate,
                 add_item=lambda **_kwargs: None,
+                salary_derived_from_worked_hours=salary_derived_from_worked_hours,
             )
         policy = self._resolve_deduction_policy(profile)
-        if policy and policy.unpaid_leave_deducts and time_summary.unpaid_leave_days > 0:
+        if (
+            policy and policy.unpaid_leave_deducts and time_summary.unpaid_leave_days > 0
+            and not salary_derived_from_worked_hours
+        ):
             unpaid_leave_deduction = (daily_rate * time_summary.unpaid_leave_days).quantize(TWOPLACES)
             if unpaid_leave_deduction > 0:
                 attendance_deduction += unpaid_leave_deduction
@@ -675,7 +730,11 @@ class PayrollEngine:
                 total_gov += contrib.amount
         total_gov = total_gov.quantize(TWOPLACES)
 
-        net = (gross - total_gov - company_deductions - attendance_deduction).quantize(TWOPLACES)
+        company_non_penalty = max(ZERO, company_deductions - penalties)
+        available = max(ZERO, gross - total_gov - penalties)
+        internal_applied = min(company_non_penalty + attendance_deduction, available)
+
+        net = (gross - total_gov - penalties - internal_applied).quantize(TWOPLACES)
         if net < 0:
             net = ZERO
 

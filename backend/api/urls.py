@@ -17,6 +17,7 @@ urlpatterns = [
     # Employees & org units
     path('employees/', views.employees, name='api_employees'),
     path('employees/<int:pk>/', views.employee_detail, name='api_employee_detail'),
+    path('employees/<int:pk>/work-pay/', views.employee_work_pay, name='api_employee_work_pay'),
     path('departments/', views.departments, name='api_departments'),
     path('departments/<int:pk>/', views.department_detail, name='api_department_detail'),
 
@@ -28,6 +29,8 @@ urlpatterns = [
     path('attendance/scan/', views.attendance_scan, name='api_attendance_scan'),
     path('attendance/records/', views.attendance_records, name='api_attendance_records'),
     path('attendance/scan-events/', views.attendance_scan_events, name='api_attendance_scan_events'),
+    path('testing/simulate-scan/', views.simulate_scan, name='api_simulate_scan'),
+    path('testing/reset-day/', views.simulation_reset, name='api_simulation_reset'),
 
     # Fingerprint enrollment
     path('enrollment/start/', views.enrollment_start, name='api_enrollment_start'),
@@ -35,11 +38,17 @@ urlpatterns = [
 
     # Schedules & shifts
     path('schedules/', views.schedules, name='api_schedules'),
+    path('work-schedules/', views.work_schedules, name='api_work_schedules'),
+    path('work-schedules/<int:pk>/', views.work_schedule_detail, name='api_work_schedule_detail'),
+    path('work-schedules/<int:pk>/employees/', views.work_schedule_employees, name='api_work_schedule_employees'),
+    path('work-schedules/<int:pk>/assign/', views.work_schedule_assign, name='api_work_schedule_assign'),
+    path('work-schedules/<int:pk>/unassign/', views.work_schedule_unassign, name='api_work_schedule_unassign'),
     path('shifts/', views.shifts, name='api_shifts'),
     path('shifts/<int:pk>/', views.shift_detail, name='api_shift_detail'),
 
     # Salary profiles
     path('salaries/', views.salaries, name='api_salaries'),
+    path('salaries/compute/', views.salary_compute, name='api_salary_compute'),
     path('salaries/<int:pk>/', views.salary_detail, name='api_salary_detail'),
 
     # Holidays
@@ -74,6 +83,7 @@ urlpatterns = [
     path('payroll/runs/', views.payroll_runs, name='api_payroll_runs'),
     path('payroll/payslips/', views.payroll_runs, name='api_payroll_payslips'),
     path('payroll/employees/<int:employee_id>/', views.payroll_employee, name='api_payroll_employee'),
+    path('payroll/employees/<int:employee_id>/preview/', views.employee_payroll_preview, name='api_employee_payroll_preview'),
     path('payroll/export/json/', views.payroll_export_json, name='api_payroll_export_json'),
     path('payroll/export/csv/', views.payroll_export_csv, name='api_payroll_export_csv'),
 

@@ -25,6 +25,7 @@ from .models import (
     OfficeLocation,
     OvertimeRequest,
     RemoteWorkLog,
+    Schedule,
     ScheduleTemplate,
     Shift,
     SiteVisit,
@@ -147,6 +148,34 @@ class ShiftAdmin(admin.ModelAdmin):
         ('Thresholds', {'fields': ('grace_period_minutes', 'late_threshold_minutes', 'absent_threshold_minutes', 'early_checkout_threshold_minutes')}),
         ('Overtime', {'fields': ('overtime_starts_after_minutes', 'minimum_overtime_minutes')}),
     )
+
+
+@admin.register(Schedule)
+class ScheduleAdmin(admin.ModelAdmin):
+    list_display = (
+        'name', 'shift_type', 'working_days_display', 'start_time', 'end_time',
+        'grace_period_mins', 'weekly_hours_required', 'employee_count', 'is_active',
+    )
+    list_filter = ('shift_type', 'is_active')
+    search_fields = ('name',)
+    readonly_fields = ('created_at', 'updated_at', 'employee_count')
+    list_per_page = 25
+    fieldsets = (
+        ('Pattern', {'fields': ('name', 'shift_type', 'is_active')}),
+        ('Working Days', {'fields': ('working_days_display', 'working_days')}),
+        ('Fixed Hours', {'fields': ('start_time', 'end_time', 'grace_period_mins'), 'classes': ('collapse',)}),
+        ('Flexible Hours', {'fields': ('weekly_hours_required',), 'classes': ('collapse',)}),
+        ('Assignment', {'fields': ('employee_count',)}),
+        ('Timestamps', {'fields': ('created_at', 'updated_at'), 'classes': ('collapse',)}),
+    )
+
+    @admin.display(description='Working Days')
+    def working_days_display(self, obj):
+        return ', '.join(Schedule.DAY_LABELS[d] for d in sorted(obj.working_days or []) if 0 <= d <= 6) or '—'
+
+    @admin.display(description='Employees')
+    def employee_count(self, obj):
+        return obj.employees.count()
 
 
 @admin.register(EmployeeSchedule)

@@ -15,8 +15,20 @@ from attendance.models import (
     Holiday,
     LeaveRequest,
     RemoteWorkLog,
+    Schedule,
     SiteVisit,
 )
+
+
+# Standard full-time day used when no schedule/shift is assigned.
+DEFAULT_REGULAR_MINUTES = 480  # 8 hours; anything beyond this is overtime
+DEFAULT_SHIFT_START = time(8, 0)
+DEFAULT_SHIFT_END = time(17, 0)
+
+# Some ingestion paths write 'CHECK_IN'/'CHECK_OUT' while the biometric log
+# table canonicalises to 'IN'/'OUT'. Accept both when pairing scans.
+CHECK_IN_TYPES = ('IN', 'CHECK_IN')
+CHECK_OUT_TYPES = ('OUT', 'CHECK_OUT')
 
 
 @dataclass(frozen=True)
@@ -53,17 +65,47 @@ class AttendanceDecision:
     notes: str = ''
 
 
+class DaySource:
+    """Where a day's scheduling expectations came from."""
+    SCHEDULED = 'SCHEDULED'      # dated EmployeeSchedule + Shift
+    PATTERN = 'PATTERN'          # HR-managed Schedule pattern via Employee.schedule
+    DEFAULT = 'DEFAULT'          # engine default flexible day
+
+
+@dataclass(frozen=True)
+class ResolvedDay:
+    """Normalized scheduling context for one employee-day.
+
+    Produced by AttendanceEngine.resolve_day() so classify() never has to
+    know which scheduling model supplied the expectations.
+    """
+    source: str
+    employee_schedule: Optional[EmployeeSchedule] = None
+    schedule_pattern: Optional[Schedule] = None
+    shift: Optional[object] = None
+    is_flexible: bool = False
+    works_on_date: bool = True
+    window: Optional[tuple] = None   # (aware start, aware end) for fixed-time days
+    policy: Optional[PolicyThresholds] = None
+
+
 class AttendanceEngine:
     """Classifies raw biometric scans against schedules, policies, leave, and holidays.
 
     Threshold resolution order (highest priority wins):
         1. Employee.attendance_policy  (per-employee override)
         2. Shift model fields          (per-shift defaults)
-        3. Hardcoded engine defaults   (fallback)
+        3. Schedule pattern            (grace period from the HR pattern)
+        4. Hardcoded engine defaults   (fallback)
+
+    Day scheduling resolution order:
+        1. Dated EmployeeSchedule      (per-assignment windows/rotations)
+        2. Employee.schedule pattern   (HR-managed weekly work pattern)
+        3. Default flexible day        (8h regular / OT beyond)
     """
 
-    def _resolve_policy(self, employee: Employee, shift=None) -> PolicyThresholds:
-        """Merge policy sources: attendance_policy > shift > defaults."""
+    def _resolve_policy(self, employee: Employee, shift=None, pattern=None) -> PolicyThresholds:
+        """Merge policy sources: attendance_policy > shift > schedule pattern > defaults."""
         defaults = PolicyThresholds()
 
         if employee.attendance_policy:
@@ -104,15 +146,32 @@ class AttendanceEngine:
                 lunch_deducted=defaults.lunch_deducted,
             )
 
+        if pattern:
+            # Pattern tier: HR controls the grace period; other thresholds
+            # keep engine defaults.
+            return PolicyThresholds(
+                grace_period_minutes=pattern.grace_period_mins,
+                late_threshold_minutes=defaults.late_threshold_minutes,
+                absent_threshold_minutes=defaults.absent_threshold_minutes,
+                early_checkout_threshold_minutes=defaults.early_checkout_threshold_minutes,
+                overtime_starts_after_minutes=defaults.overtime_starts_after_minutes,
+                minimum_overtime_minutes=defaults.minimum_overtime_minutes,
+                max_overtime_minutes=defaults.max_overtime_minutes,
+                duplicate_scan_prevention=defaults.duplicate_scan_prevention,
+                duplicate_scan_cooldown_seconds=defaults.duplicate_scan_cooldown_seconds,
+                auto_checkout_enabled=defaults.auto_checkout_enabled,
+                auto_checkout_time=defaults.auto_checkout_time,
+                break_deducted=defaults.break_deducted,
+                lunch_deducted=defaults.lunch_deducted,
+            )
+
         return defaults
 
     def calculate_employee_day(self, employee: Employee, date=None, persist=True):
         date = date or timezone.localdate()
-        schedule = self.get_schedule(employee, date)
+        resolved = self.resolve_day(employee, date)
         holiday = self.get_holiday(employee, date)
         leave = self.get_leave(employee, date)
-        shift = schedule.shift if schedule else None
-        policy = self._resolve_policy(employee, shift)
 
         logs = list(
             AttendanceLog.objects.filter(employee=employee, timestamp__date=date)
@@ -124,7 +183,7 @@ class AttendanceEngine:
                 attendance_record__date=date,
             )
         )
-        decision = self.classify(employee, date, schedule, holiday, leave, logs, breaks, policy)
+        decision = self.classify(date, resolved, holiday, leave, logs, breaks)
 
         if not persist:
             return decision
@@ -136,8 +195,8 @@ class AttendanceEngine:
             employee=employee,
             date=date,
             defaults={
-                'schedule': schedule,
-                'shift': shift,
+                'schedule': resolved.employee_schedule,
+                'shift': resolved.shift,
                 'first_check_in': first_in,
                 'last_check_out': last_out,
                 'status': decision.status,
@@ -159,9 +218,10 @@ class AttendanceEngine:
         employees = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
         return [self.calculate_employee_day(employee, date=date) for employee in employees]
 
-    def classify(self, employee, date, schedule, holiday, leave, logs, breaks, policy):
+    def classify(self, date, resolved: ResolvedDay, holiday, leave, logs, breaks):
         check_in = self.first_check_in(logs)
         check_out = self.last_check_out(logs)
+        policy = resolved.policy or PolicyThresholds()
 
         if holiday:
             if logs:
@@ -181,29 +241,45 @@ class AttendanceEngine:
                 )
             return AttendanceDecision(AttendanceRecord.Status.ON_LEAVE, notes=leave.get_leave_type_display())
 
-        if not schedule:
+        if not resolved.works_on_date:
+            # Non-working day per the assigned schedule/pattern. Real scans
+            # still count as worked time (regular up to 8h, OT beyond).
             if logs:
-                return AttendanceDecision(
-                    AttendanceRecord.Status.UNEXPECTED,
-                    worked_minutes=self.worked_minutes(check_in, check_out),
-                    notes='No active schedule for this date.',
-                )
-            return AttendanceDecision(AttendanceRecord.Status.ABSENT, notes='No active schedule.')
-
-        if not schedule.works_on(date):
-            if logs:
-                return AttendanceDecision(
-                    AttendanceRecord.Status.UNEXPECTED,
-                    worked_minutes=self.worked_minutes(check_in, check_out),
-                    notes='Attendance recorded on a non-working day.',
+                return self._flexible_shift_decision(
+                    check_in, check_out,
+                    notes='Attendance recorded on a non-working day; counted as worked time.',
                 )
             return AttendanceDecision(AttendanceRecord.Status.WEEKEND)
+
+        fixed_window = (
+            resolved.source in {DaySource.SCHEDULED, DaySource.PATTERN}
+            and not resolved.is_flexible
+            and resolved.window is not None
+        )
+
+        if not fixed_window:
+            # Flexible pattern or no scheduling at all: count valid pairs
+            # against a default 8-hour regular day instead of flagging
+            # UNEXPECTED.
+            if logs:
+                if resolved.source == DaySource.PATTERN:
+                    notes = f'Flexible pattern: {resolved.schedule_pattern.name}.'
+                else:
+                    notes = 'No active schedule for this date; default flexible shift applied.'
+                return self._flexible_shift_decision(check_in, check_out, notes=notes)
+            return AttendanceDecision(
+                AttendanceRecord.Status.ABSENT,
+                notes=(
+                    f'Flexible pattern: {resolved.schedule_pattern.name}.'
+                    if resolved.source == DaySource.PATTERN
+                    else 'No active schedule.'
+                ),
+            )
 
         if not check_in:
             return AttendanceDecision(AttendanceRecord.Status.ABSENT)
 
-        shift = schedule.shift
-        start_dt, end_dt = self.shift_window(date, schedule)
+        start_dt, end_dt = resolved.window
         minutes_late = max(0, int((check_in - start_dt).total_seconds() // 60))
 
         effective_checkout = check_out
@@ -267,6 +343,69 @@ class AttendanceEngine:
             notes='; '.join(notes_parts),
         )
 
+    def _flexible_shift_decision(self, check_in, check_out, notes=''):
+        """Classify a scan pair against a default flexible 8-hour day.
+
+        Used when no schedule/shift is assigned: all valid pairs count as
+        worked time (PRESENT); minutes beyond 8h/day become overtime.
+        """
+        if not check_in:
+            return AttendanceDecision(AttendanceRecord.Status.ABSENT, notes=notes)
+
+        worked = self.worked_minutes(check_in, check_out)
+        regular_minutes = min(worked, DEFAULT_REGULAR_MINUTES)
+        overtime = max(0, worked - DEFAULT_REGULAR_MINUTES)
+
+        status = AttendanceRecord.Status.PRESENT if worked > 0 else AttendanceRecord.Status.ABSENT
+
+        return AttendanceDecision(
+            status=status,
+            overtime_minutes=overtime,
+            worked_minutes=worked,
+            total_attendance_minutes=worked,
+            notes=notes,
+        )
+
+    def process_daily_attendance(self, employee, date=None):
+        """Transparent daily wage calculation for a single test-scan day.
+
+        Pairs the first check-in with the last check-out regardless of
+        schedule assignment and splits worked time into regular (up to
+        8 hours) and overtime (beyond 8 hours). Returns None when there
+        are no scans or no complete check-in/check-out pair.
+        """
+        date = date or timezone.localdate()
+        scans = AttendanceLog.objects.filter(
+            employee=employee, timestamp__date=date
+        ).order_by('timestamp')
+        if not scans.exists():
+            return
+
+        first_in = scans.filter(scan_type__in=CHECK_IN_TYPES).first()
+        last_out = scans.filter(scan_type__in=CHECK_OUT_TYPES).last()
+
+        if first_in and last_out:
+            delta = last_out.timestamp - first_in.timestamp
+            worked_minutes = max(0, int(delta.total_seconds() // 60))
+
+            # Valid pair is always counted; never dropped as UNEXPECTED.
+            status = (
+                AttendanceRecord.Status.PRESENT
+                if worked_minutes > 0
+                else AttendanceRecord.Status.ABSENT
+            )
+
+            # Regular vs overtime split (8 hours = 480 mins).
+            regular_mins = min(worked_minutes, DEFAULT_REGULAR_MINUTES)
+            ot_mins = max(0, worked_minutes - DEFAULT_REGULAR_MINUTES)
+
+            return {
+                'status': status,
+                'worked_minutes': worked_minutes,
+                'regular_minutes': regular_mins,
+                'overtime_minutes': ot_mins,
+            }
+
     def is_scan_allowed(self, employee: Employee) -> tuple[bool, str]:
         """Check if a new scan is allowed based on duplicate scan prevention policy."""
         policy = self._resolve_policy(employee)
@@ -295,6 +434,61 @@ class AttendanceEngine:
             .filter(Q(effective_end__isnull=True) | Q(effective_end__gte=date))
             .order_by('-effective_start')
             .first()
+        )
+
+    def get_schedule_pattern(self, employee):
+        """HR-managed weekly work pattern (Employee.schedule FK), if any."""
+        pattern = getattr(employee, 'schedule', None)
+        if pattern and pattern.is_active:
+            return pattern
+        return None
+
+    def resolve_day(self, employee, date) -> ResolvedDay:
+        """Normalize all scheduling sources into one day context.
+
+        Priority: dated EmployeeSchedule > Schedule pattern > default
+        flexible day. classify() consumes this and never sees raw models.
+        """
+        emp_schedule = self.get_schedule(employee, date)
+
+        if emp_schedule:
+            shift = emp_schedule.shift
+            works = emp_schedule.works_on(date)
+            window = self.shift_window(date, emp_schedule) if works else None
+            policy = self._resolve_policy(employee, shift)
+            return ResolvedDay(
+                source=DaySource.SCHEDULED,
+                employee_schedule=emp_schedule,
+                shift=shift,
+                is_flexible=emp_schedule.is_flexible,
+                works_on_date=works,
+                window=window,
+                policy=policy,
+            )
+
+        pattern = self.get_schedule_pattern(employee)
+        if pattern:
+            works = pattern.works_on(date)
+            flexible = pattern.shift_type == Schedule.ShiftType.FLEXIBLE
+            window = None
+            if works and not flexible and pattern.start_time and pattern.end_time:
+                start_dt = timezone.make_aware(datetime.combine(date, pattern.start_time))
+                end_dt = timezone.make_aware(datetime.combine(date, pattern.end_time))
+                window = (start_dt, end_dt)
+            return ResolvedDay(
+                source=DaySource.PATTERN,
+                schedule_pattern=pattern,
+                is_flexible=flexible,
+                works_on_date=works,
+                window=window,
+                policy=self._resolve_policy(employee, None, pattern),
+            )
+
+        return ResolvedDay(
+            source=DaySource.DEFAULT,
+            is_flexible=True,
+            works_on_date=True,
+            policy=self._resolve_policy(employee),
         )
 
     def get_holiday(self, employee, date):

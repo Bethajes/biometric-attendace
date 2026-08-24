@@ -48,6 +48,11 @@ export async function listPeriodPayslips(periodId) {
   return http.get(`/api/payroll/periods/${periodId}/payslips/`);
 }
 
+/** Per-employee payroll preview for a period (defaults to the current one). */
+export async function previewEmployeePayroll(employeeId, periodId) {
+  return http.get(`/api/payroll/employees/${employeeId}/preview/${qs(periodId ? { period: periodId } : {})}`);
+}
+
 export function payrollJsonExportUrl(periodId) {
   return `/api/payroll/export/json/${qs({ period: periodId })}`;
 }

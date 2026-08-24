@@ -42,3 +42,8 @@ export async function updateSalary(id, data) {
 export async function deleteSalary(id) {
   return http.delete(`/api/salaries/${id}/`);
 }
+
+/** Stateless derived-values preview using the exact persist-time math. */
+export function computeSalaryPreview(payload) {
+  return http.post('/api/salaries/compute/', payload);
+}

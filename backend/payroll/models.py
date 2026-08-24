@@ -67,7 +67,7 @@ class SalaryProfile(models.Model):
 
     expected_daily_hours = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('8.00'), verbose_name='Hours Per Day')
     expected_weekly_hours = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('40.00'))
-    expected_monthly_hours = models.DecimalField(max_digits=7, decimal_places=2, default=Decimal('160.00'))
+    expected_monthly_hours = models.DecimalField(max_digits=7, decimal_places=2, default=Decimal('173.33'))
     days_per_week = models.DecimalField(max_digits=4, decimal_places=2, default=Decimal('5.00'))
     break_duration = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'), verbose_name='Break Duration (minutes)')
 
@@ -92,7 +92,10 @@ class SalaryProfile(models.Model):
     )
 
     bonus_eligible = models.BooleanField(default=True)
-    overtime_eligible = models.BooleanField(default=True)
+    overtime_eligible = models.BooleanField(
+        default=True,
+        help_text='If False, the employee will not receive extra pay for overtime hours (Exempt).',
+    )
     pension_eligible = models.BooleanField(default=True)
     apply_attendance_deductions = models.BooleanField(default=True)
 

@@ -9,11 +9,13 @@ these views orchestrate them and serialize results.
 import calendar
 import csv
 import logging
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime, time as dt_time
+from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 
 from attendance.models import Shift
 from django.contrib.auth import authenticate, login, logout
+from django.db import transaction
 from django.db.models import Count, Max, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -31,6 +33,7 @@ from attendance.models import (
     AttendanceRecord,
     BiometricScanEvent,
     BiometricDevice,
+    DailyTimeSummary,
     DeviceEvent,
     Employee,
     EmployeeSchedule,
@@ -39,6 +42,7 @@ from attendance.models import (
     LeaveRequest,
     Notification,
     OvertimeRequest,
+    Schedule,
     Shift,
 )
 from attendance.services.attendance_engine import AttendanceEngine
@@ -51,7 +55,9 @@ from payroll.models import (
     PayrollPeriod,
     Payslip,
     SalaryProfile,
+    TaxRuleSet,
 )
+from payroll.forms import compute_hours, compute_salary
 from payroll.services.approval import ApprovalService
 from payroll.services.payroll_engine import PayrollEngine, PayrollEngineError
 
@@ -75,7 +81,9 @@ from .serializers import (
     PayslipListSerializer,
     SalaryProfileListSerializer,
     SalaryProfileWriteSerializer,
+    ScheduleSerializer,
     ShiftSerializer,
+    compute_salary_breakdown,
 )
 
 logger = logging.getLogger('api')
@@ -306,9 +314,10 @@ def employee_detail(request, pk):
 
     if request.method == 'GET':
         data = EmployeeDetailSerializer(employee, context={'request': request}).data
+        engine = AttendanceEngine()
         today = timezone.localdate()
         data['current_schedule'] = None
-        schedule = AttendanceEngine().get_schedule(employee, today)
+        schedule = engine.get_schedule(employee, today)
         if schedule:
             data['current_schedule'] = EmployeeScheduleSerializer(schedule).data
         data['attendance_records'] = AttendanceRecordSerializer(
@@ -317,6 +326,37 @@ def employee_detail(request, pk):
         total = employee.attendance_records.count()
         attended = employee.attendance_records.filter(status__in=PRESENT_STATUSES).count()
         data['attendance_percentage'] = round((attended / total) * 100, 1) if total else 0
+
+        # Today-at-a-glance for the profile Overview tab (read-only; the day is
+        # recalculated through the production engine only when scans exist).
+        record = AttendanceRecord.objects.filter(employee=employee, date=today).first()
+        has_scans_today = AttendanceLog.objects.filter(
+            employee=employee, timestamp__date=today,
+        ).exists()
+        if not record and has_scans_today:
+            record = engine.calculate_employee_day(employee, today)
+        expected_minutes = 0
+        if schedule and schedule.works_on(today):
+            start_dt, end_dt = engine.shift_window(today, schedule)
+            expected_minutes = max(0, int((end_dt - start_dt).total_seconds() // 60))
+        last_log = (
+            AttendanceLog.objects.select_related('device')
+            .filter(employee=employee).order_by('-timestamp').first()
+        )
+        data['today'] = {
+            'date': today.isoformat(),
+            'has_schedule': bool(schedule and schedule.works_on(today)),
+            'expected_minutes': expected_minutes,
+            'worked_minutes': record.worked_minutes if record else 0,
+            'status': record.status if record else None,
+            'check_in': record.first_check_in.isoformat() if record and record.first_check_in else None,
+            'check_out': record.last_check_out.isoformat() if record and record.last_check_out else None,
+            'late_minutes': record.minutes_late if record else 0,
+            'overtime_minutes': record.overtime_minutes if record else 0,
+            'scans_today': has_scans_today,
+            'last_device_name': last_log.device.name if last_log and last_log.device_id else None,
+            'last_scan_at': last_log.timestamp.isoformat() if last_log else None,
+        }
         return Response(data)
 
     if request.method == 'PATCH':
@@ -677,6 +717,16 @@ def attendance_scan(request):
     if record.minutes_late:
         minutes_late = record.minutes_late
 
+    # Persistence proof: re-read everything fresh from the database so the SPA
+    # can show "Attendance saved" only because Django actually stored it.
+    try:
+        log_entry.refresh_from_db()
+        record.refresh_from_db()
+        raw_event.refresh_from_db()
+        persisted = True
+    except Exception:  # pragma: no cover - defensive
+        persisted = False
+
     return Response({
         'success': True,
         'status': 'success',
@@ -712,6 +762,24 @@ def attendance_scan(request):
             'overtime_minutes': record.overtime_minutes,
             'status': record.status,
         },
+        'verification': {
+            'scan_received': persisted,
+            'attendance_saved': persisted and AttendanceRecord.objects.filter(
+                employee=employee, date=today,
+            ).exists(),
+            'employee_id': log_entry.employee_id,
+            'timestamp': log_entry.timestamp.isoformat(),
+            'device_id': device.device_id if device else None,
+            'device_pk': device.pk if device else None,
+            'scan_type': log_entry.scan_type,
+            'biometric_method': log_entry.biometric_method,
+            'source': log_entry.source,
+            'created_at': raw_event.created_at.isoformat(),
+            'attendance_log_id': log_entry.pk,
+            'attendance_record_id': record.pk,
+            'biometric_scan_event_id': raw_event.pk,
+            'attendance_status': record.status,
+        },
     }, status=status.HTTP_201_CREATED)
 
 
@@ -731,6 +799,9 @@ def attendance_records(request):
     if date_to:
         qs = qs.filter(date__lte=date_to)
     q = request.query_params.get('q', '').strip()
+    employee_id = request.query_params.get('employee')
+    if employee_id:
+        qs = qs.filter(employee_id=employee_id)
     if q:
         qs = qs.filter(
             Q(employee__first_name__icontains=q)
@@ -921,6 +992,158 @@ def shift_detail(request, pk):
     serializer.is_valid(raise_exception=True)
     serializer.save()
     return Response(serializer.data)
+
+
+# ---------------------------------------------------------------------------
+# Schedule patterns (HR-managed weekly work patterns)
+# ---------------------------------------------------------------------------
+
+def _schedule_with_counts(pk):
+    return (
+        Schedule.objects
+        .annotate(employee_count=Count('employees'))
+        .get(pk=pk)
+    )
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def work_schedules(request):
+    if request.method == 'POST':
+        forbidden = require_hr(request)
+        if forbidden:
+            return forbidden
+        serializer = ScheduleSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        schedule = serializer.save()
+        schedule.employee_count = 0
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    qs = Schedule.objects.annotate(employee_count=Count('employees')).order_by('name')
+    query = request.query_params.get('q')
+    if query:
+        qs = qs.filter(name__icontains=query)
+    schedule_type = request.query_params.get('type')
+    if schedule_type:
+        qs = qs.filter(shift_type=schedule_type.upper())
+    include_inactive = request.query_params.get('include_inactive', 'false') == 'true'
+    if not include_inactive:
+        qs = qs.filter(is_active=True)
+    return paginate(request, qs, ScheduleSerializer)
+
+
+@api_view(['GET', 'PATCH', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def work_schedule_detail(request, pk):
+    try:
+        schedule = _schedule_with_counts(pk)
+    except Schedule.DoesNotExist:
+        return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response(ScheduleSerializer(schedule).data)
+
+    forbidden = require_hr(request)
+    if forbidden:
+        return forbidden
+
+    if request.method == 'DELETE':
+        # Soft-delete: keeps historical references intact, mirrors Shifts.
+        schedule.is_active = False
+        schedule.save(update_fields=['is_active', 'updated_at'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    serializer = ScheduleSerializer(schedule, data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    serializer.save()
+    schedule.refresh_from_db()
+    schedule.employee_count = schedule.employees.count()
+    return Response(ScheduleSerializer(schedule).data)
+
+
+def _serialize_schedule_employee(employee, current_pk=None):
+    pattern = getattr(employee, 'schedule', None)
+    return {
+        'id': employee.id,
+        'organization_id': employee.organization_id,
+        'full_name': employee.full_name,
+        'department': employee.department.name if employee.department else '',
+        'current_schedule_id': pattern.pk if pattern else None,
+        'current_schedule_name': pattern.name if pattern else '',
+        'assigned_to_pattern': bool(current_pk is not None and pattern_id_or_none(pattern) == current_pk),
+    }
+
+
+def pattern_id_or_none(pattern):
+    return pattern.pk if pattern else None
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def work_schedule_employees(request, pk):
+    """Roster for the assignment picker (active employees + current pattern)."""
+    try:
+        Schedule.objects.get(pk=pk)
+    except Schedule.DoesNotExist:
+        return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    qs = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE).select_related(
+        'department', 'schedule'
+    )
+    query = request.query_params.get('q')
+    if query:
+        qs = qs.filter(
+            Q(first_name__icontains=query)
+            | Q(last_name__icontains=query)
+            | Q(organization_id__icontains=query)
+        )
+    employees = list(qs.order_by('first_name', 'last_name')[:300])
+    return Response({
+        'results': [_serialize_schedule_employee(e, pk) for e in employees],
+        'count': len(employees),
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def work_schedule_assign(request, pk):
+    """Assign one HR work pattern to a set of employees."""
+    try:
+        schedule = Schedule.objects.get(pk=pk, is_active=True)
+    except Schedule.DoesNotExist:
+        return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    forbidden = require_hr(request)
+    if forbidden:
+        return forbidden
+
+    employee_ids = request.data.get('employee_ids')
+    if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
+        return Response({'error': 'employee_ids must be a list of employee ids.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    updated = Employee.objects.filter(pk__in=employee_ids).update(schedule=schedule)
+    return Response({'schedule_id': schedule.pk, 'assigned': updated})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def work_schedule_unassign(request, pk):
+    """Remove the given employees from this pattern (schedule=NULL)."""
+    try:
+        schedule = Schedule.objects.get(pk=pk)
+    except Schedule.DoesNotExist:
+        return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    forbidden = require_hr(request)
+    if forbidden:
+        return forbidden
+
+    employee_ids = request.data.get('employee_ids')
+    if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
+        return Response({'error': 'employee_ids must be a list of employee ids.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    updated = Employee.objects.filter(pk__in=employee_ids, schedule=schedule).update(schedule=None)
+    return Response({'schedule_id': schedule.pk, 'unassigned': updated})
 
 
 # ---------------------------------------------------------------------------
@@ -1652,3 +1875,597 @@ def payroll_period_payslips(request, pk):
         'results': PayslipListSerializer(payslips, many=True).data,
         'count': payslips.count(),
     })
+
+
+# ---------------------------------------------------------------------------
+# Employee Work & Pay configuration
+# ---------------------------------------------------------------------------
+# Orchestration layer only: all money/hours math stays in payroll.forms and
+# the SalaryProfile write serializer; schedule resolution stays in the
+# AttendanceEngine. Nothing here duplicates business rules.
+
+WEEKDAY_KEYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+
+
+def _parse_time_of_day(value):
+    if not value:
+        return None
+    for fmt in ('%H:%M:%S', '%H:%M'):
+        try:
+            return datetime.strptime(str(value), fmt).time()
+        except ValueError:
+            continue
+    raise ValidationError({'time': f'Invalid time value: {value}'})
+
+
+def _parse_decimal(value, field):
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError({field: f'Invalid number: {value}'})
+
+
+def _get_or_create_shift(start_time, end_time):
+    """Reuse an existing identical shift before creating a new one."""
+    shift = (
+        Shift.objects.filter(is_active=True, start_time=start_time, end_time=end_time)
+        .order_by('pk')
+        .first()
+    )
+    if shift:
+        return shift
+    base_name = f'Daily {start_time.strftime("%H:%M")}-{end_time.strftime("%H:%M")}'
+    name, counter = base_name, 2
+    while Shift.objects.filter(name=name).exists():
+        name = f'{base_name} ({counter})'
+        counter += 1
+    return Shift.objects.create(name=name, start_time=start_time, end_time=end_time)
+
+
+def _work_pay_payload(employee):
+    today = timezone.localdate()
+    engine = AttendanceEngine()
+    profile = (
+        SalaryProfile.objects.select_related(
+            'employee', 'employee__department', 'tax_rule_set', 'overtime_rule_set',
+        )
+        .filter(employee=employee)
+        .first()
+    )
+    profile_data = None
+    if profile:
+        profile_data = compute_salary_breakdown(profile)
+        profile_data.update({
+            'payment_type': profile.payment_type,
+            'tax_category': profile.tax_category,
+            'effective_from': profile.effective_from.isoformat(),
+            'bonus_eligible': profile.bonus_eligible,
+            'overtime_eligible': profile.overtime_eligible,
+            'pension_eligible': profile.pension_eligible,
+            'apply_attendance_deductions': profile.apply_attendance_deductions,
+        })
+    schedule = engine.get_schedule(employee, today)
+    shift = schedule.shift if schedule else None
+    expected_minutes = 0
+    if shift:
+        start_dt, end_dt = engine.shift_window(today, schedule)
+        expected_minutes = max(0, int((end_dt - start_dt).total_seconds() // 60))
+
+    return {
+        'employee': {
+            'id': employee.id,
+            'name': employee.full_name,
+            'code': employee.organization_id,
+            'employment_type': employee.employment_type,
+        },
+        'profile': profile_data,
+        'schedule': {
+            'id': schedule.pk if schedule else None,
+            'shift_id': shift.pk if shift else None,
+            'shift_name': shift.name if shift else None,
+            'start_time': shift.start_time.isoformat() if shift else None,
+            'end_time': shift.end_time.isoformat() if shift else None,
+            'working_days': {day: bool(schedule and getattr(schedule, day)) for day in WEEKDAY_KEYS},
+            'effective_start': schedule.effective_start.isoformat() if schedule else None,
+            'expected_daily_minutes': expected_minutes,
+        },
+        'options': {
+            'employment_types': list(Employee.EmploymentType.values),
+            'payment_types': list(SalaryProfile.PaymentType.values),
+            'tax_categories': list(SalaryProfile.TaxCategory.values),
+            'tax_rule_sets': [
+                {'id': row['id'], 'name': row['name']}
+                for row in TaxRuleSet.objects.filter(is_active=True).values('id', 'name')
+            ],
+        },
+    }
+
+
+@api_view(['GET', 'PUT'])
+@permission_classes([IsAuthenticated])
+def employee_work_pay(request, pk):
+    """HR-facing Work & Pay configuration for one employee.
+
+    GET returns the current salary profile (with server-computed breakdown),
+    the active work schedule and form options. PUT atomically updates the
+    employment type, ONE authoritative salary source value plus schedule
+    inputs — every derived rate is recomputed by the existing payroll derive
+    math, never trusted from the client.
+    """
+    try:
+        employee = Employee.objects.select_related('department').get(pk=pk)
+    except Employee.DoesNotExist:
+        return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response(_work_pay_payload(employee))
+
+    return _apply_work_pay(request, employee)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def salary_compute(request):
+    """Stateless derived-values preview for the Work & Pay form.
+
+    Runs the exact same derive math used to persist a salary profile
+    (payroll.forms.compute_salary) without touching the database.
+    """
+    data = request.data or {}
+
+    payment_type = data.get('payment_type')
+    if payment_type not in SalaryProfile.PaymentType.values:
+        return Response({'error': 'Invalid payment type.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        source_value = _parse_decimal(data.get('source_value'), 'source_value')
+    except ValidationError:
+        return Response({'error': 'A valid salary amount is required.'}, status=status.HTTP_400_BAD_REQUEST)
+    if source_value <= 0:
+        return Response({'error': 'Salary amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        hours_per_day = _parse_decimal(data.get('hours_per_day'), 'hours_per_day')
+        days_per_week = Decimal(str(data.get('days_per_week') or 5))
+        break_minutes = _parse_decimal(data.get('break_minutes') or 0, 'break_minutes')
+    except ValidationError:
+        return Response({'error': 'Invalid schedule values.'}, status=status.HTTP_400_BAD_REQUEST)
+    if not (Decimal('0.25') <= hours_per_day <= 24):
+        return Response({'error': 'Work hours must be between 0.25 and 24.'}, status=status.HTTP_400_BAD_REQUEST)
+    if not (1 <= days_per_week <= 7) or break_minutes < 0:
+        return Response({'error': 'Days per week must be 1-7 and break cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+    if break_minutes >= hours_per_day * Decimal('60'):
+        return Response({'error': 'Break minutes must be shorter than the work day.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    hourly, daily, weekly, monthly, monthly_hours, weekly_hours = compute_salary(
+        payment_type, source_value, hours_per_day, days_per_week, break_minutes,
+    )
+    effective_daily, _weekly_h, _monthly_h, _annual_h = compute_hours(
+        hours_per_day, days_per_week, break_minutes,
+    )
+    return Response({
+        'hourly_rate': hourly,
+        'daily_equivalent': daily,
+        'weekly_equivalent': weekly,
+        'monthly_equivalent': monthly,
+        'expected_daily_hours': effective_daily,
+        'expected_weekly_hours': weekly_hours,
+        'expected_monthly_hours': monthly_hours,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def employee_payroll_preview(request, employee_id):
+    """Read-only payroll preview for one employee over a payroll period."""
+    try:
+        employee = Employee.objects.select_related('department', 'salary_profile').get(pk=employee_id)
+    except Employee.DoesNotExist:
+        return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    period = None
+    period_pk = request.query_params.get('period')
+    if period_pk:
+        try:
+            period = PayrollPeriod.objects.select_related('company', 'tax_rule_set', 'overtime_rule_set').get(pk=period_pk)
+        except PayrollPeriod.DoesNotExist:
+            return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
+    else:
+        today = timezone.localdate()
+        period = (
+            PayrollPeriod.objects.filter(start_date__lte=today, end_date__gte=today).first()
+            or PayrollPeriod.objects.order_by('-year', '-month').first()
+        )
+
+    if period is None:
+        # No configured periods yet — preview over the current month.
+        today = timezone.localdate()
+        period = SimpleNamespace(
+            pk=None,
+            start_date=today.replace(day=1),
+            end_date=today,
+            tax_rule_set=None,
+            overtime_rule_set=None,
+            company=None,
+            status='PREVIEW',
+            year=today.year,
+            month=today.month,
+        )
+
+    row = PayrollEngine().preview_employee(period, employee)
+    if row is None:
+        return Response(
+            {'error': 'No active salary profile for this employee.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    attendance = row['attendance']
+    salary = row['salary']
+    return Response({
+        'employee': {
+            'id': row['employee_id'],
+            'name': row['employee_name'],
+            'code': row['employee_code'],
+            'department': row['department'],
+        },
+        'period': {
+            'id': getattr(period, 'pk', None),
+            'year': getattr(period, 'year', None),
+            'month': getattr(period, 'month', None),
+            'start_date': period.start_date.isoformat(),
+            'end_date': period.end_date.isoformat(),
+            'status': getattr(period, 'status', 'PREVIEW'),
+        },
+        'currency': row['currency'],
+        'attendance': {
+            'expected_hours': str(attendance['expected_hours']),
+            'worked_hours': str(attendance['worked_hours']),
+            'missing_hours': str(attendance['missing_hours']),
+            'overtime_hours': str(attendance['overtime_hours']),
+            'late_minutes': attendance['late_minutes'],
+            'late_hours': str(attendance['late_hours']),
+            'absent_days': attendance['absent_days'],
+            'present_days': attendance['present_days'],
+        },
+        'earnings': {
+            'basic_salary': str(salary['basic_salary']),
+            'attendance_adjustment': str(-salary['attendance_adjustment']),
+            'overtime': str(salary['overtime']),
+            'bonus': str(salary['bonus']),
+            'allowances': str(salary['allowances']),
+        },
+        'gross_salary': str(salary['gross_salary']),
+        'deductions': {
+            'income_tax': str(salary['income_tax']),
+            'pension': str(salary['pension']),
+            'other': str(salary['other_deductions'] - salary['income_tax'] - salary['pension']),
+        },
+        'total_deductions': str(salary['total_deductions']),
+        'net_salary': str(salary['net_salary']),
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def simulate_scan(request):
+    """Testing hook: inject a fingerprint scan at an explicit timestamp and
+    run it through the production scan pipeline so HR can verify Work & Pay
+    configuration end-to-end. Admin only; every artefact is tagged simulated.
+    """
+    if resolve_role(request.user) != 'admin':
+        return Response(
+            {'error': 'Only administrators can run simulations.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    data = request.data or {}
+    try:
+        employee = Employee.objects.get(pk=data.get('employee_id'))
+    except (Employee.DoesNotExist, ValueError, TypeError):
+        return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        day = datetime.strptime(str(data.get('date')), '%Y-%m-%d').date()
+        scan_time = _parse_time_of_day(data.get('scan_time'))
+    except ValueError:
+        return Response({'error': 'Invalid date.'}, status=status.HTTP_400_BAD_REQUEST)
+    if scan_time is None:
+        return Response({'error': 'scan_time is required (HH:MM).'}, status=status.HTTP_400_BAD_REQUEST)
+
+    raw_type = str(data.get('scan_type') or 'IN').upper()
+    if raw_type not in ('IN', 'OUT'):
+        return Response({'error': 'scan_type must be IN or OUT.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    timestamp = timezone.make_aware(datetime.combine(day, scan_time))
+    log = AttendanceLog.objects.create(
+        employee=employee,
+        scan_type=raw_type,
+        event_type=(
+            AttendanceLog.EventType.CHECK_OUT if raw_type == 'OUT' else AttendanceLog.EventType.CHECK_IN
+        ),
+        biometric_method=AttendanceLog.BiometricMethod.FINGERPRINT,
+        verification_status=AttendanceLog.VerificationStatus.BYPASSED,
+        source=AttendanceLog.ScanSource.MANUAL,
+        fingerprint_id=employee.fingerprint_id or 0,
+    )
+    AttendanceLog.objects.filter(pk=log.pk).update(timestamp=timestamp)
+    log.timestamp = timestamp
+
+    engine = AttendanceEngine()
+    record = engine.calculate_employee_day(employee, day)
+
+    event = BiometricScanEvent.objects.create(
+        employee=employee,
+        device=None,
+        fingerprint_id=employee.fingerprint_id or 0,
+        timestamp=timestamp,
+        event_type=(
+            BiometricScanEvent.EventType.CHECK_OUT if raw_type == 'OUT'
+            else BiometricScanEvent.EventType.CHECK_IN
+        ),
+        processed=True,
+        attendance_log=log,
+        payload={'simulated': True, 'source': 'work_pay_tester'},
+    )
+
+    schedule = engine.get_schedule(employee, day)
+    expected_minutes = 0
+    if schedule:
+        start_dt, end_dt = engine.shift_window(day, schedule)
+        expected_minutes = max(0, int((end_dt - start_dt).total_seconds() // 60))
+
+    fresh_log = AttendanceLog.objects.filter(pk=log.pk).first()
+    fresh_record = AttendanceRecord.objects.filter(employee=employee, date=day).first()
+    return Response({
+        'success': True,
+        'scan_type': raw_type,
+        'timestamp': timestamp.isoformat(),
+        'verification': {
+            'scan_received': bool(fresh_log),
+            'attendance_saved': bool(fresh_record),
+            'employee_id': employee.pk,
+            'timestamp': fresh_log.timestamp.isoformat() if fresh_log else None,
+            'biometric_method': getattr(fresh_log, 'biometric_method', None),
+            'source': getattr(fresh_log, 'source', None),
+            'attendance_log_id': log.pk,
+            'attendance_record_id': fresh_record.pk if fresh_record else None,
+            'biometric_scan_event_id': event.pk,
+        },
+        'attendance': {
+            'date': day.isoformat(),
+            'status': fresh_record.status if fresh_record else 'ABSENT',
+            'worked_minutes': fresh_record.worked_minutes if fresh_record else 0,
+            'worked_hours': str(
+                (Decimal(fresh_record.worked_minutes) / Decimal('60')).quantize(Decimal('0.01'))
+            ) if fresh_record else '0.00',
+            'expected_minutes': expected_minutes,
+            'check_in': fresh_record.first_check_in.strftime('%H:%M:%S') if fresh_record and fresh_record.first_check_in else None,
+            'check_out': fresh_record.last_check_out.strftime('%H:%M:%S') if fresh_record and fresh_record.last_check_out else None,
+        },
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def simulation_reset(request):
+    """Testing hook: remove all simulated artefacts for one employee-day and
+    re-run the production calculation (which will mark an absence)."""
+    if resolve_role(request.user) != 'admin':
+        return Response(
+            {'error': 'Only administrators can reset simulations.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    data = request.data or {}
+    try:
+        employee = Employee.objects.get(pk=data.get('employee_id'))
+    except (Employee.DoesNotExist, ValueError, TypeError):
+        return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
+    try:
+        day = datetime.strptime(str(data.get('date')), '%Y-%m-%d').date()
+    except ValueError:
+        return Response({'error': 'Invalid date.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    deleted_events = BiometricScanEvent.objects.filter(
+        employee=employee, timestamp__date=day, payload__simulated=True,
+    ).delete()[0]
+    deleted_logs = AttendanceLog.objects.filter(employee=employee, timestamp__date=day).delete()[0]
+    deleted_records = AttendanceRecord.objects.filter(employee=employee, date=day).delete()[0]
+    deleted_summaries = DailyTimeSummary.objects.filter(employee=employee, date=day).delete()[0]
+
+    AttendanceEngine().calculate_employee_day(employee, day)
+    fresh_record = AttendanceRecord.objects.filter(employee=employee, date=day).first()
+
+    return Response({
+        'success': True,
+        'deleted': {
+            'biometric_scan_events': deleted_events,
+            'attendance_logs': deleted_logs,
+            'attendance_records': deleted_records,
+            'daily_time_summaries': deleted_summaries,
+        },
+        'day_state': {
+            'date': day.isoformat(),
+            'status': fresh_record.status if fresh_record else 'ABSENT',
+            'worked_minutes': fresh_record.worked_minutes if fresh_record else 0,
+        },
+    })
+
+
+def _apply_work_pay(request, employee):
+    forbidden = require_hr(request)
+    if forbidden:
+        return forbidden
+
+    data = request.data or {}
+
+    employment_type = data.get('employment_type')
+    if employment_type and employment_type not in Employee.EmploymentType.values:
+        return Response({'error': 'Invalid employment type.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    payment_type = data.get('payment_type') or (
+        SalaryProfile.objects.filter(employee=employee)
+        .values_list('payment_type', flat=True).first()
+        or 'MONTHLY'
+    )
+    if payment_type not in SalaryProfile.PaymentType.values:
+        return Response({'error': 'Invalid payment type.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    start_time = _parse_time_of_day(data.get('start_time'))
+    end_time = _parse_time_of_day(data.get('end_time'))
+    break_minutes = _parse_decimal(data.get('break_minutes') or 0, 'break_minutes')
+    if break_minutes < 0:
+        return Response(
+            {'error': 'Break minutes cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    span_hours = None
+    days_per_week = None
+    working_days = data.get('working_days')
+
+    if start_time or end_time:
+        if not (start_time and end_time):
+            return Response(
+                {'error': 'Both work start and end times are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        span_minutes = (
+            datetime.combine(date.today(), end_time) - datetime.combine(date.today(), start_time)
+        ).total_seconds() // 60
+        if span_minutes <= 0:
+            return Response(
+                {'error': 'Work end time must be after work start time.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if break_minutes >= span_minutes:
+            return Response(
+                {'error': 'Break duration must be shorter than the work day.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        span_hours = Decimal(span_minutes) / Decimal('60')
+
+    if working_days is not None:
+        if not isinstance(working_days, dict) or not any(bool(working_days.get(day)) for day in WEEKDAY_KEYS):
+            return Response(
+                {'error': 'Select at least one working day.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+        days_per_week = sum(1 for day in WEEKDAY_KEYS if bool(working_days.get(day)))
+
+    with transaction.atomic():
+        existing_profile = SalaryProfile.objects.select_for_update().filter(employee=employee).first()
+
+        profile_data = {
+            'employee': employee.pk,
+            'payment_type': payment_type,
+            'payment_method': data.get('payment_method')
+            or (existing_profile.payment_method if existing_profile else SalaryProfile.PaymentMethod.BANK_TRANSFER),
+            'tax_category': data.get('tax_category')
+            or (existing_profile.tax_category if existing_profile else SalaryProfile.TaxCategory.STANDARD),
+            'currency': existing_profile.currency if existing_profile else 'ETB',
+            'bonus_eligible': bool(
+                data.get('bonus_eligible', existing_profile.bonus_eligible if existing_profile else True)
+            ),
+            'overtime_eligible': bool(
+                data.get('overtime_eligible', existing_profile.overtime_eligible if existing_profile else True)
+            ),
+            'pension_eligible': bool(
+                data.get('pension_eligible', existing_profile.pension_eligible if existing_profile else True)
+            ),
+            'apply_attendance_deductions': bool(
+                data.get(
+                    'apply_attendance_deductions',
+                    existing_profile.apply_attendance_deductions if existing_profile else True,
+                )
+            ),
+            'effective_from': data.get('effective_from')
+            or (
+                existing_profile.effective_from.isoformat()
+                if existing_profile
+                else timezone.localdate().isoformat()
+            ),
+        }
+        if data.get('tax_rule_set') is not None:
+            profile_data['tax_rule_set'] = data.get('tax_rule_set')
+        elif existing_profile and existing_profile.tax_rule_set_id:
+            profile_data['tax_rule_set'] = existing_profile.tax_rule_set_id
+
+        if span_hours is not None:
+            profile_data['expected_daily_hours'] = str(span_hours.quantize(Decimal('0.01')))
+        elif existing_profile:
+            profile_data['expected_daily_hours'] = str(existing_profile.expected_daily_hours)
+
+        profile_data['break_duration'] = str(break_minutes)
+
+        if days_per_week is not None:
+            profile_data['days_per_week'] = days_per_week
+        elif existing_profile:
+            profile_data['days_per_week'] = str(existing_profile.days_per_week)
+
+        source_key = {'MONTHLY': 'monthly_salary', 'HOURLY': 'hourly_rate', 'DAILY': 'daily_rate'}[payment_type]
+        source_value = data.get('source_value')
+        if source_value is not None:
+            amount = _parse_decimal(source_value, 'source_value')
+            if amount <= 0:
+                return Response(
+                    {'error': 'Salary amount must be greater than zero.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            profile_data[source_key] = str(amount)
+        elif existing_profile:
+            profile_data[source_key] = str(getattr(existing_profile, source_key))
+        else:
+            return Response(
+                {'error': 'A salary amount is required.'}, status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = SalaryProfileWriteSerializer(
+            instance=existing_profile, data=profile_data, context={'request': request},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        if employment_type and employment_type != employee.employment_type:
+            employee.employment_type = employment_type
+            employee.save(update_fields=['employment_type', 'updated_at'])
+
+        if start_time and end_time:
+            shift = _get_or_create_shift(start_time, end_time)
+            today = timezone.localdate()
+            current = AttendanceEngine().get_schedule(employee, today)
+            flags = {
+                day: bool((working_days or {}).get(day))
+                if working_days is not None
+                else bool(getattr(current, day) if current else day in WEEKDAY_KEYS[:5])
+                for day in WEEKDAY_KEYS
+            }
+            same_shape = (
+                current
+                and current.shift_id == shift.pk
+                and all(getattr(current, day) == flags[day] for day in WEEKDAY_KEYS)
+            )
+            if not same_shape:
+                previous_end = today - timezone.timedelta(days=1)
+                handled_in_place = False
+                if current and current.shift_id == shift.pk:
+                    for day in WEEKDAY_KEYS:
+                        setattr(current, day, flags[day])
+                    current.save(update_fields=WEEKDAY_KEYS)
+                    handled_in_place = True
+                elif current and current.effective_start >= today:
+                    current.shift = shift
+                    for day in WEEKDAY_KEYS:
+                        setattr(current, day, flags[day])
+                    current.save(update_fields=['shift'] + WEEKDAY_KEYS)
+                    handled_in_place = True
+                elif current:
+                    current.effective_end = previous_end
+                    current.save(update_fields=['effective_end'])
+                if not handled_in_place:
+                    EmployeeSchedule.objects.create(
+                        employee=employee,
+                        shift=shift,
+                        effective_start=today,
+                        **flags,
+                    )
+
+    return Response(_work_pay_payload(employee))

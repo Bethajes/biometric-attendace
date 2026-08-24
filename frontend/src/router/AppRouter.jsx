@@ -8,6 +8,7 @@ import EmployeesPage from '../pages/EmployeesPage.jsx';
 import EmployeeDetailPage from '../pages/EmployeeDetailPage.jsx';
 import DepartmentsPage from '../pages/DepartmentsPage.jsx';
 import SchedulesPage from '../pages/SchedulesPage.jsx';
+import WorkSchedulesPage from '../pages/WorkSchedulesPage.jsx';
 import ShiftsPage from '../pages/ShiftsPage.jsx';
 import DevicesPage from '../pages/DevicesPage.jsx';
 import EnrollmentPage from '../pages/EnrollmentPage.jsx';
@@ -57,6 +58,7 @@ export default function AppRouter() {
         <Route path="employees/:id" element={<EmployeeDetailPage />} />
         <Route path="departments" element={<DepartmentsPage />} />
         <Route path="schedules" element={<SchedulesPage />} />
+        <Route path="work-schedules" element={<WorkSchedulesPage />} />
         <Route path="shifts" element={<ShiftsPage />} />
         <Route path="devices" element={<DevicesPage />} />
         <Route path="enrollment" element={<EnrollmentPage />} />

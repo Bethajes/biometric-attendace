@@ -14,6 +14,7 @@ from typing import Optional
 from django.db.models import Sum
 
 from attendance.models import AttendanceRecord, Employee, Holiday, LeaveRequest
+from attendance.services.attendance_engine import DEFAULT_REGULAR_MINUTES
 
 
 TWOPLACES = Decimal('0.01')
@@ -184,6 +185,12 @@ class TimeTrackingEngine:
         is_weekend = work_date.weekday() >= 5
         if record and record.schedule_id:
             is_weekend = not record.schedule.works_on(work_date)
+        else:
+            # No dated schedule on the record: honor the employee's HR
+            # work pattern so its working days are not misread as weekends.
+            pattern = getattr(employee, 'schedule', None)
+            if pattern and pattern.is_active and pattern.works_on(work_date):
+                is_weekend = False
 
         day = DayTimeSummary(
             work_date=work_date,
@@ -204,10 +211,11 @@ class TimeTrackingEngine:
         if holiday:
             day.expected_minutes = 0
             if record and record.worked_minutes:
-                # Worked on holiday
+                # Worked on holiday: only time beyond the engine's overtime
+                # classification (or beyond 8h/day for legacy records) is OT.
                 day.worked_minutes = record.worked_minutes
                 day.holiday_minutes = record.worked_minutes
-                day.overtime_minutes = record.overtime_minutes or record.worked_minutes
+                day.overtime_minutes = self._day_overtime_minutes(record)
                 day.check_in = record.first_check_in
                 day.check_out = record.last_check_out
             return day
@@ -215,9 +223,11 @@ class TimeTrackingEngine:
         if is_weekend:
             day.expected_minutes = 0
             if record and record.worked_minutes:
+                # Never blanket-convert all worked minutes into weekend OT;
+                # regular time (up to 8h) stays regular.
                 day.worked_minutes = record.worked_minutes
                 day.weekend_minutes = record.worked_minutes
-                day.overtime_minutes = record.overtime_minutes or record.worked_minutes
+                day.overtime_minutes = self._day_overtime_minutes(record)
                 day.check_in = record.first_check_in
                 day.check_out = record.last_check_out
             return day
@@ -290,6 +300,14 @@ class TimeTrackingEngine:
             summary.night_ot_minutes += day.overtime_minutes
         elif day.overtime_minutes:
             summary.weekday_ot_minutes += day.overtime_minutes
+
+    @staticmethod
+    def _day_overtime_minutes(record) -> int:
+        """Overtime for a single day: engine classification wins; legacy
+        records without engine OT are capped at time beyond 8h/day."""
+        if record.overtime_minutes:
+            return record.overtime_minutes
+        return max(0, (record.worked_minutes or 0) - DEFAULT_REGULAR_MINUTES)
 
     def _leave_on(self, work_date: date, leaves: list) -> Optional[LeaveRequest]:
         for leave in leaves:

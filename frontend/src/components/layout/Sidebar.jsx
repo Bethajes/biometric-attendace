@@ -15,6 +15,7 @@ const NAV_SECTIONS = [
       { to: '/app/employees', label: 'Employees' },
       { to: '/app/departments', label: 'Departments' },
       { to: '/app/schedules', label: 'Schedules' },
+      { to: '/app/work-schedules', label: 'Work Schedules' },
       { to: '/app/shifts', label: 'Shifts' },
       { to: '/app/holidays', label: 'Holidays' },
       { to: '/app/leave', label: 'Leave' },

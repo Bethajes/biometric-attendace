@@ -22,6 +22,7 @@ from attendance.models import (
     LeaveRequest,
     Notification,
     OvertimeRequest,
+    Schedule,
     Shift,
 )
 from organizations.models import Company, Department
@@ -56,6 +57,7 @@ class CompanySerializer(serializers.ModelSerializer):
 class EmployeeListSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(read_only=True)
     department_name = serializers.CharField(source='department.name', read_only=True, default='')
+    schedule_name = serializers.CharField(source='schedule.name', read_only=True, default='')
     fingerprint_enrolled = serializers.SerializerMethodField()
 
     class Meta:
@@ -64,6 +66,7 @@ class EmployeeListSerializer(serializers.ModelSerializer):
             'id', 'organization_id', 'first_name', 'last_name', 'full_name',
             'email', 'phone', 'job_title', 'employment_type', 'employment_status',
             'hire_date', 'department', 'department_name',
+            'schedule', 'schedule_name',
             'fingerprint_id', 'fingerprint_enrolled',
         ]
 
@@ -90,10 +93,13 @@ class EmployeeDetailSerializer(serializers.ModelSerializer):
             'contract_end_date', 'office_location', 'work_location_name',
             'weekly_working_days', 'expected_weekly_hours',
             'expected_monthly_hours', 'attendance_policy',
+            'schedule', 'schedule_name',
             'fingerprint_id', 'fingerprint_enrolled',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['fingerprint_id', 'created_at', 'updated_at']
+
+    schedule_name = serializers.CharField(source='schedule.name', read_only=True, default='')
 
     def get_manager_name(self, obj):
         return obj.manager.full_name if obj.manager else ''
@@ -108,6 +114,70 @@ class EmployeeDetailSerializer(serializers.ModelSerializer):
                 'fingerprint_id is assigned automatically during biometric enrollment.'
             )
         return value
+
+
+class ScheduleSerializer(serializers.ModelSerializer):
+    """HR-managed weekly work pattern (Schedule model).
+
+    working_days uses Python weekday numbers: 0=Mon .. 6=Sun, stored as a
+    JSON array so the field is portable across SQLite and PostgreSQL.
+    """
+
+    working_days_display = serializers.SerializerMethodField()
+    employee_count = serializers.IntegerField(read_only=True, default=0)
+    daily_minutes = serializers.IntegerField(read_only=True)
+    target_weekly_hours = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = Schedule
+        fields = [
+            'id', 'name', 'shift_type',
+            'working_days', 'working_days_display',
+            'start_time', 'end_time', 'grace_period_mins',
+            'weekly_hours_required', 'daily_minutes', 'target_weekly_hours',
+            'employee_count', 'is_active', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['created_at', 'updated_at']
+
+    def get_working_days_display(self, obj):
+        days = sorted(d for d in (obj.working_days or []) if isinstance(d, int) and 0 <= d <= 6)
+        return ', '.join(Schedule.DAY_LABELS[d] for d in days)
+
+    def validate_working_days(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError('working_days must be a list of weekday numbers.')
+        cleaned = []
+        for day in value:
+            if not isinstance(day, int) or isinstance(day, bool) or day < 0 or day > 6:
+                raise serializers.ValidationError(
+                    'Weekdays must be integers between 0 (Mon) and 6 (Sun).'
+                )
+            if day not in cleaned:
+                cleaned.append(day)
+        if not cleaned:
+            raise serializers.ValidationError('Select at least one working day.')
+        return sorted(cleaned)
+
+    def validate(self, attrs):
+        shift_type = attrs.get('shift_type') or (
+            self.instance.shift_type if self.instance else Schedule.ShiftType.FIXED
+        )
+        start = attrs.get('start_time') if 'start_time' in attrs else getattr(self.instance, 'start_time', None)
+        end = attrs.get('end_time') if 'end_time' in attrs else getattr(self.instance, 'end_time', None)
+        weekly = attrs.get('weekly_hours_required') if 'weekly_hours_required' in attrs else getattr(
+            self.instance, 'weekly_hours_required', None
+        )
+
+        if shift_type == Schedule.ShiftType.FIXED:
+            if not start or not end:
+                raise serializers.ValidationError('Fixed schedules require both start and end times.')
+            if end <= start:
+                raise serializers.ValidationError('End time must be after start time.')
+
+        if shift_type == Schedule.ShiftType.FLEXIBLE and (not weekly or weekly <= 0):
+            raise serializers.ValidationError('Flexible schedules require weekly hours greater than zero.')
+
+        return attrs
 
 
 class ShiftSerializer(serializers.ModelSerializer):

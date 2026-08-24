@@ -24,3 +24,16 @@ export async function listDepartments() {
   const data = await http.get('/api/departments/');
   return data.results;
 }
+
+/** Work & Pay config: current salary profile + schedule + form options. */
+export async function getWorkPayConfig(employeeId) {
+  return http.get(`/api/employees/${employeeId}/work-pay/`);
+}
+
+/**
+ * Persist Work & Pay changes. Django recomputes every derived rate and
+ * upserts the shift/schedule server-side.
+ */
+export async function updateWorkPayConfig(employeeId, payload) {
+  return http.put(`/api/employees/${employeeId}/work-pay/`, payload);
+}

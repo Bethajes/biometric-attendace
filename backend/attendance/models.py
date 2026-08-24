@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -113,6 +113,14 @@ class Employee(models.Model):
     expected_weekly_hours = models.DecimalField(max_digits=5, decimal_places=2, default=40)
     expected_monthly_hours = models.DecimalField(max_digits=7, decimal_places=2, default=176)
     attendance_policy = models.ForeignKey(AttendancePolicy, on_delete=models.SET_NULL, null=True, blank=True, related_name='employees')
+    schedule = models.ForeignKey(
+        'Schedule',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='employees',
+        help_text='Default weekly work pattern used when no dated EmployeeSchedule applies.',
+    )
     fingerprint_id = models.IntegerField(unique=True, null=True, blank=True)
     face_profile = models.ImageField(upload_to='employees/faces/', blank=True, null=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
@@ -225,6 +233,95 @@ class EmployeeSchedule(models.Model):
 
     def works_on(self, date):
         return getattr(self, self.WEEKDAY_FIELDS[date.weekday()])
+
+
+class Schedule(models.Model):
+    """HR-managed work pattern assigned directly to employees.
+
+    Database-agnostic by design: ``working_days`` is a JSONField holding
+    weekday numbers ([0..6], Monday=0 — Python's ``date.weekday()``
+    convention) so the same model runs on SQLite (dev) and PostgreSQL
+    (prod). Resolution order in AttendanceEngine:
+        1. Dated EmployeeSchedule (per-assignment windows/rotations)
+        2. This pattern via Employee.schedule (default weekly pattern)
+        3. Engine default flexible day
+    """
+
+    class ShiftType(models.TextChoices):
+        FIXED = 'FIXED', 'Fixed Hours (e.g., 08:00 to 17:00)'
+        FLEXIBLE = 'FLEXIBLE', 'Flexible Hours (e.g., 40 hrs/week)'
+
+    DAY_LABELS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+
+    name = models.CharField(max_length=100)
+    shift_type = models.CharField(
+        max_length=20, choices=ShiftType.choices, default=ShiftType.FIXED, db_index=True
+    )
+
+    # Database-agnostic array storage (works on SQLite & Postgres).
+    working_days = models.JSONField(
+        default=list,
+        help_text='List of working weekdays, e.g., [0, 1, 2, 3, 4] for Mon-Fri',
+    )
+
+    # For Fixed shifts
+    start_time = models.TimeField(null=True, blank=True)
+    end_time = models.TimeField(null=True, blank=True)
+    grace_period_mins = models.PositiveIntegerField(
+        default=15, help_text='Minutes allowed late before penalty'
+    )
+
+    # For Flexible shifts
+    weekly_hours_required = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = 'Schedule Pattern'
+        verbose_name_plural = 'Schedule Patterns'
+
+    def __str__(self):
+        return f'{self.name} ({self.get_shift_type_display()})'
+
+    def clean(self):
+        days = self.working_days if isinstance(self.working_days, list) else None
+        if not days:
+            raise ValidationError('Select at least one working day.')
+        if any((not isinstance(d, int) or d < 0 or d > 6) for d in days):
+            raise ValidationError('working_days must contain integers between 0 (Mon) and 6 (Sun).')
+
+        if self.shift_type == self.ShiftType.FIXED:
+            if not self.start_time or not self.end_time:
+                raise ValidationError('Fixed schedules require both start and end times.')
+            if self.end_time <= self.start_time:
+                raise ValidationError('End time must be after start time for fixed schedules.')
+
+        if self.shift_type == self.ShiftType.FLEXIBLE and (
+            not self.weekly_hours_required or self.weekly_hours_required <= 0
+        ):
+            raise ValidationError('Flexible schedules require weekly hours greater than zero.')
+
+    def works_on(self, date):
+        return date.weekday() in set(self.working_days or [])
+
+    @property
+    def daily_minutes(self):
+        """Planned minutes per working day; None for flexible patterns."""
+        if self.shift_type != self.ShiftType.FIXED or not self.start_time or not self.end_time:
+            return None
+        delta = datetime.combine(date.min, self.end_time) - datetime.combine(date.min, self.start_time)
+        return max(0, int(delta.total_seconds() // 60))
+
+    @property
+    def target_weekly_hours(self):
+        """Expected hours per week implied by this pattern."""
+        if self.shift_type == self.ShiftType.FLEXIBLE:
+            return self.weekly_hours_required
+        minutes = (self.daily_minutes or 0) * len(self.working_days or [])
+        return (Decimal(minutes) / Decimal(60)).quantize(Decimal('0.01'))
 
 
 class ScheduleTemplate(models.Model):
