@@ -1,12 +1,8 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// Dev server proxies every backend route to Django so the SPA is same-origin
-// (session cookies + CSRF just work, no CORS involved).
-// base '/app/' keeps built asset URLs (/app/assets/...) aligned with the
-// Django view that serves dist/index.html for every /app/* route.
 export default defineConfig({
-  base: '/app/',
+  base: '/',
   plugins: [react()],
   server: {
     port: 5173,
