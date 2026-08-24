@@ -6,7 +6,7 @@ Single Passenger (WSGI) process serves everything same-origin:
 |-----------|--------------------------------------------|
 | `/app/*`  | React build (`frontend/dist`) via `api/spa.py` |
 | `/api/*`  | Django REST endpoints                      |
-| `/admin/` | Jazzmin admin                              |
+| `/admin/` | Django admin                               |
 | `/static/`| Whitenoise from `backend/staticfiles/`     |
 | `/media/` | Uploaded photos / fingerprints             |
 
