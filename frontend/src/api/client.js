@@ -105,3 +105,19 @@ export function qs(params = {}) {
   const str = search.toString();
   return str ? `?${str}` : '';
 }
+
+// Helper to extract CSRF token from cookies
+export function getCsrfToken() {
+  const match = document.cookie.match(/csrftoken=([^;]+)/);
+  return match ? match[1] : null;
+}
+
+// Example Axios / Fetch configuration
+// Add the header to outgoing requests:
+client.interceptors.request.use((config) => {
+  const token = getCsrfToken();
+  if (token) {
+    config.headers['X-CSRFToken'] = token;
+  }
+  return config;
+});

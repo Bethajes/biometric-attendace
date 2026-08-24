@@ -1,7 +1,12 @@
 from django.urls import path
 
 from . import views
+from django.views.decorators.csrf import ensure_csrf_cookie
+from django.http import JsonResponse
 
+@ensure_csrf_cookie
+def csrf_token_view(request):
+    return JsonResponse({'detail': 'CSRF cookie set'})
 urlpatterns = [
     # Auth & roles
     path('auth/csrf/', views.auth_csrf, name='api_auth_csrf'),
@@ -9,6 +14,7 @@ urlpatterns = [
     path('auth/logout/', views.auth_logout, name='api_auth_logout'),
     path('auth/me/', views.auth_me, name='api_auth_me'),
     path('roles/', views.roles, name='api_roles'),
+    path('api/csrf/', csrf_token_view, name='csrf-token'),
 
     # Dashboard
     path('dashboard/stats/', views.dashboard_stats, name='api_dashboard_stats'),
@@ -89,4 +95,5 @@ urlpatterns = [
 
     # Reports
     path('reports/overview/', views.reports_overview, name='api_reports_overview'),
+    path('api/csrf/', csrf_token_view, name='csrf-token'),
 ]

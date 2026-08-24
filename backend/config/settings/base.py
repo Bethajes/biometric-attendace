@@ -12,6 +12,14 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
+CSRF_TRUSTED_ORIGINS = [
+    "https://biometric.agrigebeta.com",
+]
+
+CSRF_COOKIE_HTTPONLY = False  # Allows JS (document.cookie) to read 'csrftoken'
+CSRF_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SECURE = True
+
 load_dotenv()
 
 def get_env_bool(name, default=False):
