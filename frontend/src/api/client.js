@@ -4,22 +4,56 @@
  * Uses Django session authentication (cookie) + CSRF token header.
  * All requests are same-origin (Vite dev proxy or Django static mount),
  * so credentials are always sent.
+ *
+ * CSRF Token Strategy:
+ * 1. Extract from cookies (primary source for static SPA)
+ * 2. Cache in memory for performance
+ * 3. Fall back to /api/auth/csrf/ endpoint if needed
  */
 
-let csrfToken = '';
+let cachedCsrfToken = '';
 
-export function setCsrfToken(token) {
-  if (token) csrfToken = token;
+/**
+ * Extract CSRF token from document.cookie.
+ * Django sets this automatically after successful login or fresh GET.
+ */
+function extractCsrfFromCookie() {
+  const match = document.cookie.match(/csrftoken=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
 }
 
+/**
+ * Get CSRF token from cache or cookies.
+ * Falls back to endpoint call if needed.
+ */
 export function getCsrfToken() {
-  return csrfToken;
+  // Try cache first
+  if (cachedCsrfToken) {
+    return cachedCsrfToken;
+  }
+  // Try cookie
+  const tokenFromCookie = extractCsrfFromCookie();
+  if (tokenFromCookie) {
+    cachedCsrfToken = tokenFromCookie;
+    return tokenFromCookie;
+  }
+  // Return empty string (will be fetched on next request if needed)
+  return '';
+}
+
+/**
+ * Manually set CSRF token in cache (used after /api/auth/csrf/ call).
+ * Mostly used during login flow to ensure we have a valid token.
+ */
+export function setCsrfToken(token) {
+  if (token) {
+    cachedCsrfToken = token;
+  }
 }
 
 /**
  * Re-fetch a fresh CSRF token from Django (also refreshes the cookie).
- * Needed after server restarts, login/logout, or when the in-memory
- * token was never bootstrapped (e.g. first request failed).
+ * Needed when cookie expires or during login flow.
  */
 async function refreshCsrfToken() {
   try {
@@ -29,18 +63,30 @@ async function refreshCsrfToken() {
     });
     if (response.ok) {
       const data = await response.json();
-      if (data?.csrfToken) csrfToken = data.csrfToken;
+      if (data?.csrfToken) {
+        cachedCsrfToken = data.csrfToken;
+      }
+      // Also extract from the Set-Cookie header if present
+      const tokenFromCookie = extractCsrfFromCookie();
+      if (tokenFromCookie) {
+        cachedCsrfToken = tokenFromCookie;
+      }
     }
   } catch {
-    // Network down — the retried request will surface the real error.
+    // Network down — will retry on next request.
   }
 }
 
 async function request(method, path, body, options = {}, retried = false) {
   const headers = { Accept: 'application/json', ...(options.headers || {}) };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+  // Attach CSRF token for non-safe methods
   if (method !== 'GET' && method !== 'HEAD') {
-    headers['X-CSRFToken'] = csrfToken;
+    const token = getCsrfToken();
+    if (token) {
+      headers['X-CSRFToken'] = token;
+    }
   }
 
   const response = await fetch(path, {
@@ -62,7 +108,8 @@ async function request(method, path, body, options = {}, retried = false) {
   }
 
   // A 403 on an unsafe method usually means the CSRF token went stale
-  // (server restart, cookie rotation). Refresh once and retry.
+  // (server restart, cookie rotation, static SPA without token on first load).
+  // Refresh once and retry.
   const csrfFailure =
     response.status === 403 &&
     method !== 'GET' &&
@@ -70,6 +117,7 @@ async function request(method, path, body, options = {}, retried = false) {
     !retried &&
     (!data || data.detail?.toLowerCase().includes('csrf'));
   if (csrfFailure) {
+    cachedCsrfToken = ''; // Clear cache to force refresh
     await refreshCsrfToken();
     return request(method, path, body, options, true);
   }
@@ -105,19 +153,3 @@ export function qs(params = {}) {
   const str = search.toString();
   return str ? `?${str}` : '';
 }
-
-// Helper to extract CSRF token from cookies
-export function getCsrfToken() {
-  const match = document.cookie.match(/csrftoken=([^;]+)/);
-  return match ? match[1] : null;
-}
-
-// Example Axios / Fetch configuration
-// Add the header to outgoing requests:
-client.interceptors.request.use((config) => {
-  const token = getCsrfToken();
-  if (token) {
-    config.headers['X-CSRFToken'] = token;
-  }
-  return config;
-});

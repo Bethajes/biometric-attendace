@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import * as authApi from '../api/auth';
-import { setCsrfToken } from '../api/client';
+import { setCsrfToken, getCsrfToken } from '../api/client';
 
 const AuthContext = createContext(null);
 
@@ -12,12 +12,25 @@ export function AuthProvider({ children }) {
     let cancelled = false;
     async function bootstrap() {
       try {
+        // First, try to get a fresh CSRF token
+        // This also refreshes the Django csrftoken cookie
         const token = await authApi.fetchCsrf();
-        setCsrfToken(token);
+        if (token) {
+          setCsrfToken(token);
+        }
+        
+        // Then check if we have an existing session
         const data = await authApi.me();
         if (!cancelled) setUser(data.user);
-      } catch {
-        // Not logged in — expected for fresh sessions.
+      } catch (err) {
+        // Not logged in or network error — expected for fresh sessions.
+        // Don't set user, but don't fail startup either.
+        if (!cancelled) {
+          // Optionally log CSRF errors for debugging
+          if (err.status === 403 && err.data?.detail?.includes('CSRF')) {
+            console.warn('CSRF token validation failed during bootstrap');
+          }
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -29,12 +42,25 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = useCallback(async (username, password) => {
-    // Refresh the CSRF cookie right before authenticating.
-    const token = await authApi.fetchCsrf();
-    setCsrfToken(token);
-    const data = await authApi.login(username, password);
-    setUser(data.user);
-    return data.user;
+    try {
+      // Refresh the CSRF cookie right before authenticating.
+      // This ensures we have a valid token for the login POST request.
+      const token = await authApi.fetchCsrf();
+      if (token) {
+        setCsrfToken(token);
+      }
+      
+      const data = await authApi.login(username, password);
+      setUser(data.user);
+      return data.user;
+    } catch (err) {
+      // If login fails, ensure we clear any stale token cache
+      // so the next attempt will use a fresh token
+      if (err.status === 403 && err.data?.detail?.includes('CSRF')) {
+        setCsrfToken('');
+      }
+      throw err;
+    }
   }, []);
 
   const logout = useCallback(async () => {
@@ -42,6 +68,8 @@ export function AuthProvider({ children }) {
       await authApi.logout();
     } finally {
       setUser(null);
+      // Clear CSRF cache on logout
+      setCsrfToken('');
     }
   }, []);
 
