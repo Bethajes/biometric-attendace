@@ -21,7 +21,8 @@ export function AuthProvider({ children }) {
         
         // Then check if we have an existing session
         const data = await authApi.me();
-        if (!cancelled) setUser(data.user);
+        const meData = data?.data || data;
+        if (!cancelled) setUser(meData?.user || (meData?.id ? meData : null));
       } catch (err) {
         // Not logged in or network error — expected for fresh sessions.
         // Don't set user, but don't fail startup either.
@@ -45,14 +46,37 @@ export function AuthProvider({ children }) {
     try {
       // Refresh the CSRF cookie right before authenticating.
       // This ensures we have a valid token for the login POST request.
-      const token = await authApi.fetchCsrf();
-      if (token) {
-        setCsrfToken(token);
+      const csrfToken = await authApi.fetchCsrf();
+      if (csrfToken) {
+        setCsrfToken(csrfToken);
       }
-      
-      const data = await authApi.login(username, password);
-      setUser(data.user);
-      return data.user;
+
+      const response = await authApi.login(username, password);
+      const resData = response?.data || response;
+
+      // Handle direct user objects, nested user objects, or DRF token responses
+      const user = resData?.user || (resData?.id ? resData : null);
+      const token = resData?.token || resData?.access || resData?.key;
+
+      if (token) {
+        localStorage.setItem('token', token);
+      }
+
+      if (user) {
+        setUser(user);
+        return user;
+      }
+
+      console.warn('Login succeeded but user payload missing:', resData);
+      // Fallback: fetch user profile from /api/auth/me/
+      const profileRes = await authApi.me();
+      const profile = profileRes?.data || profileRes;
+      const profileUser = profile?.user || (profile?.id ? profile : null);
+      if (profileUser) {
+        setUser(profileUser);
+        return profileUser;
+      }
+      throw new Error('Login succeeded but no user profile was returned.');
     } catch (err) {
       // If login fails, ensure we clear any stale token cache
       // so the next attempt will use a fresh token
@@ -68,6 +92,7 @@ export function AuthProvider({ children }) {
       await authApi.logout();
     } finally {
       setUser(null);
+      localStorage.removeItem('token');
       // Clear CSRF cache on logout
       setCsrfToken('');
     }
