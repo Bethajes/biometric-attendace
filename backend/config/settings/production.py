@@ -17,4 +17,32 @@ else:
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 SESSION_COOKIE_SECURE = True
 CSRF_COOKIE_SECURE = True
-SECURE_SSL_REDIRECT = True
+SECURE_SSL_REDIRECT = get_env_bool('SECURE_SSL_REDIRECT', True)
+SECURE_HSTS_SECONDS = 31536000
+SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+SECURE_REFERRER_POLICY = 'same-origin'
+
+# Shared cPanel hosts rarely run Redis; the in-memory channel layer keeps
+# device-event handling working under WSGI. Opt into Redis explicitly via
+# USE_REDIS_CHANNEL_LAYER=true (needed only for multi-process ASGI setups).
+if not get_env_bool('USE_REDIS_CHANNEL_LAYER', False):
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels.layers.InMemoryChannelLayer',
+        }
+    }
+
+# Passenger serves everything same-origin from one Django process:
+# /app/* (React build), /api, /admin, /static (whitenoise), /media.
+SPA_DIST_DIR = os.getenv(
+    'SPA_DIST_DIR',
+    str(BASE_DIR.parent / 'frontend' / 'dist'),
+)
+
+# Compress static assets at collectstatic time (no manifest — avoids 500s
+# when a release lands before collectstatic completes).
+# NOTE: Django ≥5.1 requires the STORAGES dict (STATICFILES_STORAGE is gone).
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+}
