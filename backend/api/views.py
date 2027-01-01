@@ -21,6 +21,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
@@ -140,6 +141,8 @@ def _session_payload(user):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def auth_login(request):
+    # Django REST framework asks only signed-in people for the CSRF token.
+    SessionAuthentication().enforce_csrf(request)
     credentials = SignInSerializer(data=request.data)
     if not credentials.is_valid():
         return Response(

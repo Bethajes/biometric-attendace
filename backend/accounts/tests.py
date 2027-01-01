@@ -144,6 +144,19 @@ class SignInLimitTests(TestCase):
                 response = Client().post('/api/auth/login/', body, content_type='application/json')
                 self.assertEqual(response.status_code, 400)
 
+    def test_a_page_of_another_site_cannot_sign_in(self):
+        browser = Client(enforce_csrf_checks=True)
+        for password in (PASSWORD, 'wrong'):
+            response = browser.post('/api/auth/login/', {'username': 'boss', 'password': password})
+            self.assertEqual(response.status_code, 403)
+        self.assertEqual(SignInFailure.objects.count(), 0)
+        token = browser.get('/api/auth/csrf/').json()['csrfToken']
+        response = browser.post(
+            '/api/auth/login/', {'username': 'boss', 'password': PASSWORD},
+            content_type='application/json', HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(response.status_code, 200)
+
     def test_a_forged_proxy_header_is_not_believed(self):
         codes = [
             self.sign_in(HTTP_X_FORWARDED_FOR=f'192.0.2.{n}').status_code for n in range(6)
