@@ -1,9 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 
+/**
+ * Where to go after signing in. The pages that Django renders send people here
+ * with ?next=/remote/. Only an address of this site is followed.
+ */
+function destination(location) {
+  const next = new URLSearchParams(location.search).get('next');
+  const { origin } = window.location;
+  try {
+    const url = new URL(next || location.state?.from || '/app', origin);
+    if (url.origin === origin) return url;
+  } catch { /* not an address */ }
+  return new URL('/app', origin);
+}
+
 export default function LoginPage() {
-  const { login } = useAuth();
+  const { isAuthenticated, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [username, setUsername] = useState('');
@@ -11,13 +25,19 @@ export default function LoginPage() {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const url = destination(location);
+    if (/^\/app(\/|$)/.test(url.pathname)) navigate(url.pathname + url.search, { replace: true });
+    else window.location.replace(url.href);
+  }, [isAuthenticated, location, navigate]);
+
   async function handleSubmit(event) {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
       await login(username, password);
-      navigate(location.state?.from || '/app', { replace: true });
     } catch (err) {
       setError(err.message || 'Login failed. Check your credentials.');
     } finally {

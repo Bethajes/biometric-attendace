@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { hasRole, HR_TEAM, PAYROLL_TEAM } from '../../access.js';
 import { listNotifications } from '../../api/system.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useWebSerial } from '../../context/WebSerialContext.jsx';
 
 export default function Topbar({ title, eyebrow = 'Attendance Operations' }) {
-  const { logout } = useAuth();
+  const { user, logout } = useAuth();
+  const mayUseReader = hasRole(user, HR_TEAM);
+  const mayReadNotifications = hasRole(user, PAYROLL_TEAM);
   const { isConnected, isReconnecting, error: serialError } = useWebSerial();
   const navigate = useNavigate();
   const [unreadCount, setUnreadCount] = useState(0);
 
   useEffect(() => {
+    if (!mayReadNotifications) return undefined;
     let cancelled = false;
     async function poll() {
       try {
@@ -26,7 +30,7 @@ export default function Topbar({ title, eyebrow = 'Attendance Operations' }) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, []);
+  }, [mayReadNotifications]);
 
   const pillClass = isConnected ? 'connected' : isReconnecting || serialError ? 'error' : '';
   const pillLabel = isConnected
@@ -48,38 +52,42 @@ export default function Topbar({ title, eyebrow = 'Attendance Operations' }) {
         <h1>{title}</h1>
       </div>
       <div className="top-actions">
-        <button
-          type="button"
-          className={`serial-pill ${pillClass}`}
-          onClick={handleSerialPill}
-          title="Persistent scanner status — click to manage devices"
-        >
-          <span className="dot" />
-          <span>{pillLabel}</span>
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          style={{ position: 'relative' }}
-          title="Notifications"
-          onClick={() => navigate('/app/notifications')}
-        >
-          Bell
-          {unreadCount > 0 && (
-            <span
-              className="badge danger"
-              style={{
-                position: 'absolute',
-                top: -6,
-                right: -6,
-                fontSize: '0.68rem',
-                padding: '1px 5px',
-              }}
-            >
-              {unreadCount > 99 ? '99+' : unreadCount}
-            </span>
-          )}
-        </button>
+        {mayUseReader && (
+          <button
+            type="button"
+            className={`serial-pill ${pillClass}`}
+            onClick={handleSerialPill}
+            title="Persistent scanner status — click to manage devices"
+          >
+            <span className="dot" />
+            <span>{pillLabel}</span>
+          </button>
+        )}
+        {mayReadNotifications && (
+          <button
+            type="button"
+            className="icon-button"
+            style={{ position: 'relative' }}
+            title="Notifications"
+            onClick={() => navigate('/app/notifications')}
+          >
+            Bell
+            {unreadCount > 0 && (
+              <span
+                className="badge danger"
+                style={{
+                  position: 'absolute',
+                  top: -6,
+                  right: -6,
+                  fontSize: '0.68rem',
+                  padding: '1px 5px',
+                }}
+              >
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
+          </button>
+        )}
         <button type="button" className="icon-button" onClick={() => logout()}>
           Sign Out
         </button>

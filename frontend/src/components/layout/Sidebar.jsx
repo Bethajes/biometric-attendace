@@ -1,46 +1,47 @@
 import { NavLink } from 'react-router-dom';
+import { hasRole, HR_TEAM, PAYROLL_TEAM } from '../../access.js';
 
+/** An entry without `roles` is for everybody who is signed in. */
 const NAV_SECTIONS = [
   {
     label: 'Overview',
     items: [
-      { to: '/app', label: 'Dashboard', end: true },
-      { to: '/app/attendance', label: 'Attendance' },
-      { to: '/app/reports', label: 'Reports' },
+      { to: '/app', label: 'Dashboard', end: true, roles: PAYROLL_TEAM },
+      { to: '/app/attendance', label: 'Attendance', roles: PAYROLL_TEAM },
+      { to: '/app/reports', label: 'Reports', roles: PAYROLL_TEAM },
     ],
   },
   {
     label: 'People',
     items: [
-      { to: '/app/employees', label: 'Employees' },
-      { to: '/app/departments', label: 'Departments' },
-      { to: '/app/schedules', label: 'Schedules' },
-      { to: '/app/work-schedules', label: 'Work Schedules' },
-      { to: '/app/shifts', label: 'Shifts' },
+      { to: '/app/employees', label: 'Employees', roles: PAYROLL_TEAM },
+      { to: '/app/departments', label: 'Departments', roles: PAYROLL_TEAM },
+      { to: '/app/schedules', label: 'Schedules', roles: PAYROLL_TEAM },
+      { to: '/app/work-schedules', label: 'Work Schedules', roles: PAYROLL_TEAM },
+      { to: '/app/shifts', label: 'Shifts', roles: PAYROLL_TEAM },
       { to: '/app/holidays', label: 'Holidays' },
-      { to: '/app/leave', label: 'Leave' },
-      { to: '/app/overtime', label: 'Overtime' },
+      { to: '/app/leave', label: 'Leave', roles: PAYROLL_TEAM },
+      { to: '/app/overtime', label: 'Overtime', roles: PAYROLL_TEAM },
     ],
   },
   {
     label: 'Devices',
     items: [
-      { to: '/app/devices', label: 'Devices' },
-      { to: '/app/enrollment', label: 'Enrollment' },
+      { to: '/app/devices', label: 'Devices', roles: HR_TEAM },
+      { to: '/app/enrollment', label: 'Enrollment', roles: HR_TEAM },
     ],
   },
   {
     label: 'Payroll',
-    roles: ['admin', 'hr', 'payroll'],
     items: [
-      { to: '/app/payroll', label: 'Payroll' },
-      { to: '/app/salaries', label: 'Salary Profiles' },
+      { to: '/app/payroll', label: 'Payroll', roles: PAYROLL_TEAM },
+      { to: '/app/salaries', label: 'Salary Profiles', roles: PAYROLL_TEAM },
     ],
   },
   {
     label: 'System',
     items: [
-      { to: '/app/notifications', label: 'Notifications' },
+      { to: '/app/notifications', label: 'Notifications', roles: PAYROLL_TEAM },
       { to: '/app/settings', label: 'Settings' },
     ],
   },
@@ -62,7 +63,8 @@ export default function Sidebar({ user }) {
 
       <nav className="nav">
         {NAV_SECTIONS.map((section) => {
-          if (section.roles && !section.roles.includes(role)) return null;
+          const items = section.items.filter((item) => !item.roles || hasRole(user, item.roles));
+          if (items.length === 0) return null;
           return (
             <div key={section.label}>
               <p
@@ -77,7 +79,7 @@ export default function Sidebar({ user }) {
               >
                 {section.label}
               </p>
-              {section.items.map((item) => (
+              {items.map((item) => (
                 <NavLink
                   key={item.to}
                   to={item.to}
@@ -94,20 +96,22 @@ export default function Sidebar({ user }) {
       </nav>
 
       <div className="sidebar-footer">
-        <a
-          className="nav-link"
-          href="/admin/"
-          onClick={(event) => {
-            if (!window.confirm('Open the Django admin in a new tab?')) {
-              event.preventDefault();
-            }
-          }}
-          target="_blank"
-          rel="noreferrer"
-        >
-          <span className="nav-icon">A</span>
-          <span>Django Admin</span>
-        </a>
+        {user?.is_staff && (
+          <a
+            className="nav-link"
+            href="/admin/"
+            onClick={(event) => {
+              if (!window.confirm('Open the Django admin in a new tab?')) {
+                event.preventDefault();
+              }
+            }}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <span className="nav-icon">A</span>
+            <span>Django Admin</span>
+          </a>
+        )}
         <div className="nav-link" style={{ cursor: 'default' }}>
           <span className="nav-icon">{initial}</span>
           <span>{user?.first_name || user?.username || 'Account'}{role !== 'admin' ? ` · ${role}` : ''}</span>

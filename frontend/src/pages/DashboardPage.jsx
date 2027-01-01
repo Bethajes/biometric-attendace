@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { dashboardStats } from '../api/dashboard.js';
 import { submitScan } from '../api/attendance.js';
+import { hasRole, HR_TEAM } from '../access.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useWebSerial } from '../context/WebSerialContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { Card, DataTable, EmptyState, Spinner, StatCard } from '../components/common/ui.jsx';
@@ -10,6 +12,7 @@ export default function DashboardPage() {
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [feed, setFeed] = useState([]);
+  const { user } = useAuth();
   const { isConnected, subscribe } = useWebSerial();
   const toast = useToast();
 
@@ -98,40 +101,42 @@ export default function DashboardPage() {
       </div>
 
       <div className="grid-2">
-        <Card
-          title="Live Scan Feed"
-          subtitle={
-            isConnected
-              ? 'Scanner connected — scans are processed by Django in real time.'
-              : 'Scanner offline — connect from the Devices page.'
-          }
-        >
-          {feed.length === 0 ? (
-            <EmptyState
-              title="Waiting for scans"
-              message={isConnected ? 'Ask an employee to use the fingerprint reader.' : 'Connect the scanner to see live activity.'}
-            />
-          ) : (
-            <div className="live-feed">
-              {feed.map((entry) => (
-                <div key={entry.id} className="feed-item">
-                  <div>
-                    <strong>{entry.name}</strong>
-                    <div className="muted" style={{ fontSize: '0.78rem' }}>
-                      {entry.code ? `${entry.code} · ` : ''}
-                      {entry.message}
+        {hasRole(user, HR_TEAM) && (
+          <Card
+            title="Live Scan Feed"
+            subtitle={
+              isConnected
+                ? 'Scanner connected — scans are processed by Django in real time.'
+                : 'Scanner offline — connect from the Devices page.'
+            }
+          >
+            {feed.length === 0 ? (
+              <EmptyState
+                title="Waiting for scans"
+                message={isConnected ? 'Ask an employee to use the fingerprint reader.' : 'Connect the scanner to see live activity.'}
+              />
+            ) : (
+              <div className="live-feed">
+                {feed.map((entry) => (
+                  <div key={entry.id} className="feed-item">
+                    <div>
+                      <strong>{entry.name}</strong>
+                      <div className="muted" style={{ fontSize: '0.78rem' }}>
+                        {entry.code ? `${entry.code} · ` : ''}
+                        {entry.message}
+                      </div>
+                    </div>
+                    <div className="row">
+                      <span className="badge">{entry.scanType}</span>
+                      <StatusBadge value={entry.status} />
+                      <span className="muted mono">{entry.at}</span>
                     </div>
                   </div>
-                  <div className="row">
-                    <span className="badge">{entry.scanType}</span>
-                    <StatusBadge value={entry.status} />
-                    <span className="muted mono">{entry.at}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </Card>
+                ))}
+              </div>
+            )}
+          </Card>
+        )}
 
         <Card title="Recent Activity" subtitle="Latest biometric events recorded server-side.">
           <DataTable

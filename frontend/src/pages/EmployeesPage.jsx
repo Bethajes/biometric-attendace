@@ -4,6 +4,8 @@ import { listEmployees, createEmployee, updateEmployee, deleteEmployee, listDepa
 import { Card, DataTable, EmptyState, Spinner } from '../components/common/ui.jsx';
 import StatusBadge from '../components/common/StatusBadge.jsx';
 import ConfirmDialog from '../components/common/ConfirmDialog.jsx';
+import { hasRole, HR_TEAM } from '../access.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 
 const EMPTY_FORM = {
@@ -32,6 +34,8 @@ export default function EmployeesPage() {
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState(null);
   const toast = useToast();
+  const { user } = useAuth();
+  const canManage = hasRole(user, HR_TEAM);
 
   const load = useCallback(() => {
     const params = { page };
@@ -111,6 +115,7 @@ export default function EmployeesPage() {
       await load();
     } catch (err) {
       toast.error(err.message || 'Delete failed');
+      if (err.status === 409) setDeleting(null);
     } finally {
       setBusy(false);
     }
@@ -133,9 +138,11 @@ export default function EmployeesPage() {
             }}
             style={{ width: 220 }}
           />
-          <button type="button" className="btn btn-primary" onClick={openCreate}>
-            + Add Employee
-          </button>
+          {canManage && (
+            <button type="button" className="btn btn-primary" onClick={openCreate}>
+              + Add Employee
+            </button>
+          )}
         </div>
       }
     >
@@ -160,12 +167,12 @@ export default function EmployeesPage() {
                 row.fingerprint_enrolled
                   ? <span className="badge success">#{row.fingerprint_id}</span>
                   : <span className="badge muted">Not enrolled</span> },
-              { key: 'actions', header: '', render: (row) => (
+              ...(canManage ? [{ key: 'actions', header: '', render: (row) => (
                 <div className="row" style={{ flexWrap: 'nowrap' }}>
                   <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(row)}>Edit</button>
                   <button type="button" className="btn btn-danger btn-sm" onClick={() => setDeleting(row)}>Delete</button>
                 </div>
-              ) },
+              ) }] : []),
             ]}
             empty={<EmptyState title="No employees found" message="Try a different search." />}
           />
@@ -227,8 +234,8 @@ export default function EmployeesPage() {
                 <div className="field">
                   <label>Status</label>
                   <select value={form.employment_status} onChange={(e) => setForm({ ...form, employment_status: e.target.value })}>
-                    {['ACTIVE', 'PROBATION', 'SUSPENDED', 'TERMINATED'].map((status) => (
-                      <option key={status} value={status}>{status}</option>
+                    {['ACTIVE', 'INACTIVE', 'ON_LEAVE', 'SUSPENDED', 'RESIGNED', 'TERMINATED'].map((status) => (
+                      <option key={status} value={status}>{status.replaceAll('_', ' ')}</option>
                     ))}
                   </select>
                 </div>
@@ -250,7 +257,7 @@ export default function EmployeesPage() {
       <ConfirmDialog
         open={Boolean(deleting)}
         title={`Delete ${deleting?.full_name}?`}
-        message="This permanently removes the employee and their fingerprint slot reference. Attendance history may be affected."
+        message="Only for an entry made by mistake. An employee with attendance, leave, pay or other records is kept: when they leave, set their status to Resigned or Terminated."
         confirmLabel="Delete"
         danger
         busy={busy}

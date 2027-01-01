@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { listSchedules, createSchedule, listShifts } from '../api/schedules.js';
 import { Card, DataTable, EmptyState, Spinner } from '../components/common/ui.jsx';
 import StatusBadge from '../components/common/StatusBadge.jsx';
+import { hasRole, HR_TEAM } from '../access.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 
 const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
@@ -18,6 +20,7 @@ export default function SchedulesPage() {
   });
   const [busy, setBusy] = useState(false);
   const toast = useToast();
+  const { user } = useAuth();
 
   function load() {
     listSchedules()
@@ -60,11 +63,11 @@ export default function SchedulesPage() {
       <Card
         title="Employee Schedules"
         subtitle="The AttendanceEngine reads these to classify scans."
-        actions={
+        actions={hasRole(user, HR_TEAM) && (
           <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowForm((value) => !value)}>
             {showForm ? 'Close' : '+ Add Schedule'}
           </button>
-        }
+        )}
       >
         {showForm && (
           <form onSubmit={handleSubmit} style={{ marginBottom: 16 }}>

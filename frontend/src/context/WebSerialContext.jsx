@@ -28,6 +28,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { hasRole, HR_TEAM } from '../access';
 import { useAuth } from './AuthContext';
 import {
   pairWebSerial,
@@ -176,7 +177,9 @@ function parseLine(line) {
 }
 
 export function WebSerialProvider({ children }) {
-  const { isAuthenticated } = useAuth();
+  const { user } = useAuth();
+  // The server takes scans from a browser only for HR and administrators.
+  const mayUseReader = hasRole(user, HR_TEAM);
 
   const [isSupported] = useState(
     () => typeof navigator !== 'undefined' && 'serial' in navigator,
@@ -658,7 +661,7 @@ export function WebSerialProvider({ children }) {
 
   // ── Auto-reconnect previously authorized port on mount ─────────────
   useEffect(() => {
-    if (!isSupported || !isAuthenticated) return undefined;
+    if (!isSupported || !mayUseReader) return undefined;
 
     let cancelled = false;
     async function autoReconnect() {
@@ -721,7 +724,7 @@ export function WebSerialProvider({ children }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSupported, isAuthenticated]);
+  }, [isSupported, mayUseReader]);
 
   // ── Periodic DEVICE_STATUS heartbeat keeps Django last_seen fresh ──
   useEffect(() => {

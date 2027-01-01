@@ -1,0 +1,21 @@
+{% load static %}
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>No access | SmartAttend Enterprise</title>
+    <link rel="stylesheet" href="{% static 'attendance/css/app.css' %}">
+</head>
+<body>
+    <main class="main">
+        <section class="panel">
+            <div class="panel-header"><h2>You cannot open this page</h2></div>
+            <div class="panel-body">
+                <p>Your account does not have the role for it. If you need this page, ask an administrator.</p>
+                <p><a class="button primary" href="/app/">Go to SmartAttend</a></p>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

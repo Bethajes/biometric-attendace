@@ -9,7 +9,7 @@ export default function App() {
     <AuthProvider>
       <WebSerialProvider>
         <ToastProvider>
-          <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <BrowserRouter>
             <AppRouter />
           </BrowserRouter>
         </ToastProvider>

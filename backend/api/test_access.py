@@ -53,6 +53,8 @@ TABLE = {
     '': {'GET': ANYBODY},
     'legal/': {'GET': ANYBODY},
     'app/<path>': {'GET': ANYBODY},
+    'assets/<path>': {'GET': ANYBODY},
+    'favicon.svg': {'GET': ANYBODY},
     'logout/': {'GET': ANYBODY, 'POST': ANYBODY},
 
     # Signing in
@@ -206,8 +208,9 @@ def addresses(patterns=None, prefix=''):
     """(address as written in the tables, view) for the whole site."""
     for item in patterns if patterns is not None else get_resolver().url_patterns:
         route = str(item.pattern)
-        if route.startswith('^app/'):
-            route = 'app/<path>'
+        route = {
+            '^app/(?P<path>.*)$': 'app/<path>', '^(?P<path>assets/.+)$': 'assets/<path>',
+        }.get(route, route)
         for kind in ('pk', 'device_id', 'enrollment_id', 'command_id', 'request_id', 'employee_id', 'year', 'month'):
             route = route.replace(f'<int:{kind}>', '<n>')
         route = route.replace('<str:action>', '<action>')
@@ -226,7 +229,7 @@ def sample(address):
     """A real URL for an address of the tables."""
     if address == 'time-tracking/employee/<n>/<n>/<n>/':
         return f'/time-tracking/employee/{N}/2027/1/'
-    return '/' + address.replace('<n>', str(N)).replace('<action>', 'approve').replace('<path>', '')
+    return '/' + address.replace('<n>', str(N)).replace('<action>', 'approve').replace('<path>', 'x')
 
 
 def refused(response):

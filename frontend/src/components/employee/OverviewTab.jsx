@@ -1,5 +1,7 @@
 import { Card, EmptyState, StatCard } from '../common/ui.jsx';
 import StatusBadge from '../common/StatusBadge.jsx';
+import { hasRole, HR_TEAM } from '../../access.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useWebSerial } from '../../context/WebSerialContext.jsx';
 
 function minutesToHours(minutes) {
@@ -12,6 +14,7 @@ function timeOf(iso) {
 }
 
 export default function OverviewTab({ employee }) {
+  const { user } = useAuth();
   const { isConnected, deviceInfo, linkedDeviceId, isSupported } = useWebSerial();
   const today = employee.today;
 
@@ -39,18 +42,20 @@ export default function OverviewTab({ employee }) {
           </p>
         </Card>
 
-        <Card title="Fingerprint Device">
-          {!isSupported ? (
-            <p className="muted">This browser does not support Web Serial. Use Chrome/Edge over HTTPS or localhost.</p>
-          ) : isConnected ? (
-            <p>
-              <span className="badge success">Connected</span>{' '}
-              <span className="muted">{deviceInfo ? `${deviceInfo} · ` : ''}linked to device #{linkedDeviceId ?? '—'}</span>
-            </p>
-          ) : (
-            <p><span className="badge muted">Disconnected</span> <span className="muted">Connect a scanner from the Attendance page to run live scans.</span></p>
-          )}
-        </Card>
+        {hasRole(user, HR_TEAM) && (
+          <Card title="Fingerprint Device">
+            {!isSupported ? (
+              <p className="muted">This browser does not support Web Serial. Use Chrome/Edge over HTTPS or localhost.</p>
+            ) : isConnected ? (
+              <p>
+                <span className="badge success">Connected</span>{' '}
+                <span className="muted">{deviceInfo ? `${deviceInfo} · ` : ''}linked to device #{linkedDeviceId ?? '—'}</span>
+              </p>
+            ) : (
+              <p><span className="badge muted">Disconnected</span> <span className="muted">Connect a scanner from the Attendance page to run live scans.</span></p>
+            )}
+          </Card>
+        )}
       </div>
 
       <Card title="Profile">
