@@ -6,5 +6,5 @@ class AccountsConfig(AppConfig):
     name = 'accounts'
 
     def ready(self):
-        from . import sign_in_limit
+        from . import checks, sign_in_limit  # noqa: F401 (checks registers itself)
         sign_in_limit.connect()

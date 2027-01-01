@@ -1,5 +1,6 @@
-"""The sign-in limit and the password rules."""
+"""The sign-in limit, the password rules and the secret key."""
 
+import hashlib
 from datetime import timedelta
 from unittest import mock
 
@@ -8,9 +9,10 @@ from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
-from django.test import Client, TestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
+from . import checks
 from .models import SignInFailure
 from .sign_in_limit import LIMITS, client_address, wait_message
 
@@ -214,3 +216,13 @@ class PasswordRuleTests(TestCase):
             '/api/auth/login/', {'username': 'old', 'password': '1'}, content_type='application/json',
         )
         self.assertEqual(response.status_code, 200)
+
+
+class SecretKeyTests(SimpleTestCase):
+    def test_the_key_of_the_example_stops_an_update_of_the_live_site(self):
+        known = {hashlib.sha256(b'published').hexdigest()}
+        with mock.patch.object(checks, 'PUBLISHED_KEYS', known):
+            for key, debug, serious in (('published', False, True), ('published', True, False), ('own key', False, None)):
+                with self.subTest(key=key, debug=debug), self.settings(SECRET_KEY=key, DEBUG=debug):
+                    found = [problem.is_serious() for problem in checks.secret_key_is_secret(None)]
+                    self.assertEqual(found, [] if serious is None else [serious])
