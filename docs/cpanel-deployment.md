@@ -56,6 +56,38 @@ Open **Setup Python App**, then the application, then **Environment variables**.
 
 PostgreSQL is the better place when several people work at the same time. Its database must have the encoding `UTF8`: `SHOW server_encoding;` tells.
 
+### Try the first update on a copy
+
+Do this after the steps above. It leaves the site alone, and no record leaves the server. In **Terminal**:
+
+```bash
+cd ~/repositories/biometric-attendace && git fetch origin && git worktree add --detach ~/rehearsal origin/main
+~/virtualenv/repositories/biometric-attendace/backend/3.12/bin/python -m venv ~/rehearsal/venv
+source ~/rehearsal/venv/bin/activate && cd ~/rehearsal/backend && pip install -r requirements.txt
+export DJANGO_SETTINGS_MODULE=config.settings.production
+python manage.py backup_database
+```
+
+The last line names the backup. Put it in a second database whose name ends with `rehearsal`:
+
+- SQLite: `cp <backup>.sqlite3 ~/rehearsal.sqlite3 && export DATABASE_URL=sqlite:///$HOME/rehearsal.sqlite3`
+- PostgreSQL: make the empty database `<account>_rehearsal` in cPanel, then
+  `export DATABASE_URL="postgres://<user>:<password>@127.0.0.1:5432/<account>_rehearsal?sslmode=prefer"`
+  `pg_restore --no-owner --exit-on-error --dbname "$DATABASE_URL" <backup>.dump`
+
+Change the tables of that copy. The first command does nothing when it sees another database:
+
+```bash
+python manage.py database_in_use | grep -E 'rehearsal(\.sqlite3)?$' && python manage.py migrate
+python manage.py shell -c "print(Employee.objects.count(), 'employees,', AttendanceLog.objects.count(), 'scans, the newest at', AttendanceLog.objects.order_by('timestamp').values_list('timestamp', flat=True).last())"
+```
+
+It went well when each change ends with `OK`, and the numbers are right. Remove the copy, and close the Terminal:
+
+```bash
+cd && rm -f ~/rehearsal.sqlite3 && git -C ~/repositories/biometric-attendace worktree remove --force ~/rehearsal
+```
+
 ### Settings
 
 A variable in **Setup Python App** wins over the same one in `~/.smartattend_env`.
