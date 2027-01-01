@@ -1,8 +1,6 @@
 ---
-# cPanel Git Version Control deployment hook.
-# Runs inside the repository clone after each push to the tracked branch.
-# One-time manual setup is documented in docs/cpanel-deployment.md.
+# cPanel Git Version Control runs this in the folder of the repository after
+# "Deploy HEAD Commit". Setup and settings: docs/cpanel-deployment.md.
 deployment:
   tasks:
-    - export DEPLOY_LOG="$HOME/smartattend-deploy.log"
     - /bin/bash scripts/cpanel-deploy.sh

@@ -11,3 +11,11 @@ __pycache__/
 .vscode/
 node_modules/
 frontend/dist/
+
+# Made on the server by cPanel, by the application and by the deploy script.
+# cPanel only deploys while Git sees no changes in the folder.
+frontend/dist-live*/
+backend/tmp/
+backend/public/
+backend/stderr.log
+*.sqlite3-journal
