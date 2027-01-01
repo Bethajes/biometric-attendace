@@ -86,6 +86,7 @@ INSTALLED_APPS = [
     'channels',
     'rest_framework',
     'corsheaders',
+    'accounts',
     'organizations',
     'attendance',
     'device_manager',
@@ -126,6 +127,25 @@ WSGI_APPLICATION = 'config.wsgi.application'
 ASGI_APPLICATION = 'config.asgi.application'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+AUTHENTICATION_BACKENDS = [
+    # Refuses after repeated wrong passwords. It must stay first.
+    'accounts.backends.SignInLimitBackend',
+    'django.contrib.auth.backends.ModelBackend',
+]
+
+# How many proxies of our own stand between the visitor and Django. Each adds
+# one entry to X-Forwarded-For. 0 means that the header is not believed.
+TRUSTED_PROXY_COUNT = int(os.getenv('TRUSTED_PROXY_COUNT') or 0)
+
+# Checked whenever a password is set: in Django admin, and by the
+# createsuperuser and changepassword commands. Old passwords keep working.
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator', 'OPTIONS': {'min_length': 10}},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
 
 # The React SPA is the single login surface; Django auth redirects land there.
 LOGIN_URL = '/app/login/'

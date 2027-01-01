@@ -27,6 +27,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from accounts.sign_in_limit import seconds_to_wait, wait_message
 from attendance.models import (
     AttendanceLog,
     AttendanceRecord,
@@ -82,6 +83,7 @@ from .serializers import (
     SalaryProfileWriteSerializer,
     ScheduleSerializer,
     ShiftSerializer,
+    SignInSerializer,
     compute_salary_breakdown,
 )
 
@@ -137,15 +139,24 @@ def _session_payload(user):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def auth_login(request):
-    username = request.data.get('username', '')
-    password = request.data.get('password', '')
-    if not username or not password:
+    credentials = SignInSerializer(data=request.data)
+    if not credentials.is_valid():
         return Response(
             {'error': 'Username and password are required.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    user = authenticate(request, username=username, password=password)
+    username = credentials.validated_data['username']
+    user = authenticate(
+        request, username=username, password=credentials.validated_data['password'],
+    )
     if user is None:
+        seconds = seconds_to_wait(request, username)
+        if seconds:
+            return Response(
+                {'error': wait_message(seconds)},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={'Retry-After': str(seconds)},
+            )
         return Response(
             {'error': 'Invalid credentials.'},
             status=status.HTTP_400_BAD_REQUEST,
