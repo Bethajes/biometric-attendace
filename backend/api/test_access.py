@@ -53,6 +53,7 @@ TABLE = {
     '': {'GET': ANYBODY},
     'legal/': {'GET': ANYBODY},
     'app/<path>': {'GET': ANYBODY},
+    'logout/': {'GET': ANYBODY, 'POST': ANYBODY},
 
     # Signing in
     'api/auth/csrf/': {'GET': ANYBODY},
@@ -349,7 +350,7 @@ class AccessTableTests(Fixture, TestCase):
                 for method, allowed in rules.items():
                     with self.subTest(role=role, method=method, address=address):
                         response = self.ask(client, method, address)
-                        if address == 'api/auth/logout/' and role != VISITOR:
+                        if address.endswith('logout/') and role != VISITOR:
                             client.force_login(self.users[role])
                         if role in allowed:
                             self.assertFalse(refused(response), response.status_code)

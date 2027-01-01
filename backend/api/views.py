@@ -28,6 +28,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from accounts.sign_in_limit import seconds_to_wait, wait_message
+from attendance.exports import spreadsheet_cell
 from attendance.models import (
     AttendanceLog,
     AttendanceRecord,
@@ -1349,8 +1350,8 @@ def payroll_export_csv(request):
     ])
     for row in _payroll_payload(period)['employees']:
         writer.writerow([
-            row['employee_code'],
-            row['employee_name'],
+            spreadsheet_cell(row['employee_code']),
+            spreadsheet_cell(row['employee_name']),
             row['attendance']['expected_hours'],
             row['attendance']['worked_hours'],
             row['attendance']['overtime_hours'],

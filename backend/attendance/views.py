@@ -16,9 +16,10 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.generic import CreateView, DetailView, TemplateView, UpdateView
 from django.views.generic.list import ListView
 
-from api.permissions import HR_TEAM, PAYROLL_TEAM, RoleRequiredMixin, page_for
+from api.permissions import HR_TEAM, PAYROLL_TEAM, RoleRequiredMixin, page_for, resolve_role
 from device_manager.device_api import device_or_role, require_device_auth
 
+from .exports import html_table, spreadsheet_cell
 from .forms import (
     AttendancePolicyForm,
     DepartmentForm,
@@ -80,6 +81,7 @@ class EnterpriseContextMixin(RoleRequiredMixin):
     unless the page names other roles."""
 
     allowed_roles = HR_TEAM
+    hr_only_nav = {'devices', 'cloud_devices', 'remote', 'sites', 'policies', 'roles'}
     page_title = ''
     active_nav = ''
 
@@ -110,6 +112,8 @@ class EnterpriseContextMixin(RoleRequiredMixin):
             ('roles', 'User Roles', 'user_roles'),
             ('settings', 'Settings', 'system_settings'),
         ]
+        if resolve_role(self.request.user) not in HR_TEAM:
+            context['nav_items'] = [item for item in context['nav_items'] if item[0] not in self.hr_only_nav]
         return context
 
 
@@ -148,34 +152,30 @@ class EnterpriseListMixin(EnterpriseContextMixin, ListView):
         return super().render_to_response(context, **response_kwargs)
 
     def export_response(self, export_format):
-        rows = self.get_queryset()
         filename = f'{self.export_filename}-{timezone.localdate()}'
+        headings = [label for _field, label in self.export_fields]
+        rows = (
+            [self.resolve_attr(row, field) for field, _label in self.export_fields]
+            for row in self.get_queryset()
+        )
+        if export_format in ('csv', 'excel'):
+            rows = (map(spreadsheet_cell, row) for row in rows)
         if export_format == 'csv':
             response = HttpResponse(content_type='text/csv')
-            response['Content-Disposition'] = f'attachment; filename="{filename}.csv"'
             writer = csv.writer(response)
-            writer.writerow([label for _field, label in self.export_fields])
-            for row in rows:
-                writer.writerow([self.resolve_attr(row, field) for field, _label in self.export_fields])
-            return response
-        if export_format in ['excel', 'pdf']:
-            content_type = 'application/vnd.ms-excel' if export_format == 'excel' else 'text/html'
-            extension = 'xls' if export_format == 'excel' else 'html'
-            response = HttpResponse(content_type=content_type)
-            response['Content-Disposition'] = f'attachment; filename="{filename}.{extension}"'
-            response.write('<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}th{background:#eef3f7}</style></head><body>')
-            response.write(f'<h1>{self.page_title}</h1><table><thead><tr>')
-            for _field, label in self.export_fields:
-                response.write(f'<th>{label}</th>')
-            response.write('</tr></thead><tbody>')
-            for row in rows:
-                response.write('<tr>')
-                for field, _label in self.export_fields:
-                    response.write(f'<td>{self.resolve_attr(row, field)}</td>')
-                response.write('</tr>')
-            response.write('</tbody></table></body></html>')
-            return response
-        return redirect(self.request.path)
+            writer.writerow(headings)
+            writer.writerows(rows)
+            extension = 'csv'
+        elif export_format == 'excel':
+            response = HttpResponse(html_table(self.page_title, headings, rows), content_type='application/vnd.ms-excel')
+            extension = 'xls'
+        elif export_format == 'pdf':
+            response = HttpResponse(html_table(self.page_title, headings, rows), content_type='text/html')
+            extension = 'html'
+        else:
+            return redirect(self.request.path)
+        response['Content-Disposition'] = f'attachment; filename="{filename}.{extension}"'
+        return response
 
     @staticmethod
     def resolve_attr(obj, path):
@@ -974,7 +974,14 @@ class SmartLoginView(LoginView):
 
 
 class SmartLogoutView(LogoutView):
+    """POST ends the session. GET only opens the sign-in page, so that a link on
+    another site cannot sign anybody out."""
+
+    http_method_names = ['get', 'post', 'options']
     next_page = 'login'
+
+    def get(self, request, *args, **kwargs):
+        return redirect(self.next_page)
 
 
 # ---------------------------------------------------------------------------
