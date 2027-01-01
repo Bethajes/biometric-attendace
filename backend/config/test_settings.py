@@ -83,4 +83,7 @@ class ServerSettingsTests(SimpleTestCase):
     def test_the_example_has_no_secret_and_a_folder_that_exists(self):
         example = dotenv_values(BASE_DIR.parent / '.env.example')
         self.assertFalse(example['SECRET_KEY'])
-        self.assertTrue(Path(parse_database_url(example['DATABASE_URL'])['NAME']).parent.is_dir())
+        database = Path(parse_database_url(example['DATABASE_URL'])['NAME'])
+        self.assertTrue(database.parent.is_dir())
+        # Git tracks that one, so the records of a developer could end up in a commit.
+        self.assertNotEqual(database, BASE_DIR / 'db.sqlite3')
