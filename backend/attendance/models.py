@@ -64,6 +64,13 @@ class AttendancePolicy(models.Model):
 
 
 class Employee(models.Model):
+    """A person whose work is recorded.
+
+    Somebody who leaves is set to Resigned or Terminated, never deleted. So the
+    models that record something about a person link here with PROTECT, and
+    ``attendance.services.employee_removal`` deletes only a mistaken entry.
+    """
+
     class EmploymentStatus(models.TextChoices):
         ACTIVE = 'ACTIVE', 'Active'
         INACTIVE = 'INACTIVE', 'Inactive'
@@ -191,7 +198,7 @@ class Shift(models.Model):
 
 
 class EmployeeSchedule(models.Model):
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='schedules')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='schedules')
     department = models.ForeignKey('organizations.Department', on_delete=models.SET_NULL, null=True, blank=True)
     shift = models.ForeignKey(Shift, on_delete=models.PROTECT, related_name='employee_schedules')
     effective_start = models.DateField(db_index=True)
@@ -394,7 +401,7 @@ class LeaveRequest(models.Model):
         BEREAVEMENT = 'BEREAVEMENT', 'Bereavement'
         COMPOFF = 'COMPOFF', 'Comp-off'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='leave_requests')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='leave_requests')
     leave_type = models.CharField(max_length=20, choices=LeaveType.choices, default=LeaveType.ANNUAL)
     start_date = models.DateField()
     end_date = models.DateField()
@@ -425,7 +432,7 @@ class LeaveRequest(models.Model):
 
 
 class LeaveBalance(models.Model):
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='leave_balances')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='leave_balances')
     leave_type = models.CharField(max_length=20, choices=LeaveRequest.LeaveType.choices)
     year = models.PositiveIntegerField()
     allocated_days = models.DecimalField(max_digits=6, decimal_places=2, default=0)
@@ -477,7 +484,7 @@ class AttendanceLog(models.Model):
         API = 'API', 'API'
         SELF_SERVICE = 'SELF_SERVICE', 'Self Service'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE)
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT)
     timestamp = models.DateTimeField(auto_now_add=True)
 
     event_type = models.CharField(
@@ -526,7 +533,7 @@ class BiometricScanEvent(models.Model):
         ERROR = 'ERROR', 'Error'
 
     employee = models.ForeignKey(
-        Employee, on_delete=models.SET_NULL, null=True, blank=True,
+        Employee, on_delete=models.PROTECT, null=True, blank=True,
         related_name='biometric_scan_events',
     )
     device = models.ForeignKey(
@@ -575,7 +582,7 @@ class AttendanceRecord(models.Model):
         REMOTE = 'REMOTE', 'Remote Work'
         ON_SITE = 'ON_SITE', 'Site Visit'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='attendance_records')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='attendance_records')
     date = models.DateField(db_index=True)
     schedule = models.ForeignKey(EmployeeSchedule, on_delete=models.SET_NULL, null=True, blank=True)
     shift = models.ForeignKey(Shift, on_delete=models.SET_NULL, null=True, blank=True)
@@ -610,7 +617,7 @@ class AttendanceRecord(models.Model):
 
 
 class DailyTimeSummary(models.Model):
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='daily_time_summaries')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='daily_time_summaries')
     date = models.DateField(db_index=True)
     attendance_record = models.OneToOneField(
         'AttendanceRecord', on_delete=models.SET_NULL, null=True, blank=True,
@@ -657,7 +664,7 @@ class DailyTimeSummary(models.Model):
 
 
 class MonthlyTimeSummary(models.Model):
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='monthly_time_summaries')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='monthly_time_summaries')
     year = models.PositiveIntegerField(db_index=True)
     month = models.PositiveIntegerField(db_index=True)
 
@@ -731,7 +738,7 @@ class OvertimeRequest(models.Model):
         APPROVED = 'APPROVED', 'Approved'
         REJECTED = 'REJECTED', 'Rejected'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='overtime_requests')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='overtime_requests')
     date = models.DateField()
     requested_minutes = models.PositiveIntegerField()
     approved_minutes = models.PositiveIntegerField(default=0)
@@ -751,7 +758,7 @@ class OvertimeRequest(models.Model):
 
 
 class SiteVisit(models.Model):
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='site_visits')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='site_visits')
     date = models.DateField()
     location_name = models.CharField(max_length=200)
     purpose = models.TextField(blank=True)
@@ -777,7 +784,7 @@ class RemoteWorkLog(models.Model):
         COMPLETED = 'COMPLETED', 'Completed'
         CANCELLED = 'CANCELLED', 'Cancelled'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='remote_work_logs')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='remote_work_logs')
     date = models.DateField()
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PLANNED, db_index=True)
     start_time = models.TimeField(null=True, blank=True)
@@ -805,7 +812,7 @@ class EnrollmentRequest(models.Model):
         FAILED = 'FAILED', 'Failed'
         CANCELLED = 'CANCELLED', 'Cancelled'
 
-    employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name='enrollment_requests')
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name='enrollment_requests')
     fingerprint_id = models.PositiveIntegerField()
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
     device = models.ForeignKey('BiometricDevice', on_delete=models.SET_NULL, null=True, blank=True, related_name='enrollment_requests')

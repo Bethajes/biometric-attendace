@@ -25,6 +25,9 @@ DEFAULT_REGULAR_MINUTES = 480  # 8 hours; anything beyond this is overtime
 DEFAULT_SHIFT_START = time(8, 0)
 DEFAULT_SHIFT_END = time(17, 0)
 
+# Written on a day without a scan, for somebody who has no schedule.
+NO_SCHEDULE_NOTE = 'No active schedule.'
+
 # Some ingestion paths write 'CHECK_IN'/'CHECK_OUT' while the biometric log
 # table canonicalises to 'IN'/'OUT'. Accept both when pairing scans.
 CHECK_IN_TYPES = ('IN', 'CHECK_IN')
@@ -272,7 +275,7 @@ class AttendanceEngine:
                 notes=(
                     f'Flexible pattern: {resolved.schedule_pattern.name}.'
                     if resolved.source == DaySource.PATTERN
-                    else 'No active schedule.'
+                    else NO_SCHEDULE_NOTE
                 ),
             )
 

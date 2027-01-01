@@ -33,7 +33,6 @@ from attendance.models import (
     AttendanceRecord,
     BiometricScanEvent,
     BiometricDevice,
-    DailyTimeSummary,
     DeviceEvent,
     Employee,
     EmployeeSchedule,
@@ -46,6 +45,7 @@ from attendance.models import (
     Shift,
 )
 from attendance.services.attendance_engine import AttendanceEngine
+from attendance.services.employee_removal import EmployeeHasRecords, delete_employee
 from organizations.models import Company, Department
 from payroll.models import (
     Allowance,
@@ -340,7 +340,10 @@ def employee_detail(request, pk):
         serializer.save()
         return Response(serializer.data)
 
-    employee.delete()
+    try:
+        delete_employee(employee)
+    except EmployeeHasRecords as error:
+        return Response({'error': str(error)}, status=status.HTTP_409_CONFLICT)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -2048,6 +2051,7 @@ def employee_payroll_preview(request, employee_id):
 
 @api_view(['POST'])
 @permission_classes([allow(write=ADMIN_ONLY)])
+@transaction.atomic
 def simulate_scan(request):
     """Testing hook: inject a fingerprint scan at an explicit timestamp and
     run it through the production scan pipeline so HR can verify Work & Pay
@@ -2142,9 +2146,10 @@ def simulate_scan(request):
 
 @api_view(['POST'])
 @permission_classes([allow(write=ADMIN_ONLY)])
+@transaction.atomic
 def simulation_reset(request):
-    """Testing hook: remove all simulated artefacts for one employee-day and
-    re-run the production calculation (which will mark an absence)."""
+    """Testing hook: remove the simulated scans of one employee-day and work the
+    day out again from the real scans that are left, or as an absence."""
     data = request.data or {}
     try:
         employee = Employee.objects.get(pk=data.get('employee_id'))
@@ -2155,28 +2160,28 @@ def simulation_reset(request):
     except ValueError:
         return Response({'error': 'Invalid date.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    deleted_events = BiometricScanEvent.objects.filter(
+    # A simulated scan is known by both marks that simulate_scan() leaves. The
+    # tag alone is not enough: other code stores what a client sent as payload.
+    simulated = BiometricScanEvent.objects.filter(
         employee=employee, timestamp__date=day, payload__simulated=True,
-    ).delete()[0]
-    deleted_logs = AttendanceLog.objects.filter(employee=employee, timestamp__date=day).delete()[0]
-    deleted_records = AttendanceRecord.objects.filter(employee=employee, date=day).delete()[0]
-    deleted_summaries = DailyTimeSummary.objects.filter(employee=employee, date=day).delete()[0]
+        attendance_log__verification_status=AttendanceLog.VerificationStatus.BYPASSED,
+    )
+    logs = AttendanceLog.objects.filter(pk__in=list(simulated.values_list('attendance_log', flat=True)))
+    deleted_events = simulated.delete()[0]
+    deleted_logs = logs.delete()[0]
 
-    AttendanceEngine().calculate_employee_day(employee, day)
-    fresh_record = AttendanceRecord.objects.filter(employee=employee, date=day).first()
+    record = AttendanceEngine().calculate_employee_day(employee, day)
 
     return Response({
         'success': True,
         'deleted': {
             'biometric_scan_events': deleted_events,
             'attendance_logs': deleted_logs,
-            'attendance_records': deleted_records,
-            'daily_time_summaries': deleted_summaries,
         },
         'day_state': {
             'date': day.isoformat(),
-            'status': fresh_record.status if fresh_record else 'ABSENT',
-            'worked_minutes': fresh_record.worked_minutes if fresh_record else 0,
+            'status': record.status,
+            'worked_minutes': record.worked_minutes,
         },
     })
 

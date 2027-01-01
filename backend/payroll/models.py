@@ -40,7 +40,7 @@ class SalaryProfile(models.Model):
 
     employee = models.OneToOneField(
         'attendance.Employee',
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name='salary_profile',
     )
     payment_type = models.CharField(
@@ -373,7 +373,7 @@ class Allowance(models.Model):
         OTHER = 'OTHER', 'Other'
 
     employee = models.ForeignKey(
-        'attendance.Employee', on_delete=models.CASCADE, related_name='payroll_allowances'
+        'attendance.Employee', on_delete=models.PROTECT, related_name='payroll_allowances'
     )
     allowance_type = models.CharField(max_length=20, choices=AllowanceType.choices)
     name = models.CharField(max_length=160)
@@ -417,7 +417,7 @@ class Bonus(models.Model):
         PAID = 'PAID', 'Paid'
 
     employee = models.ForeignKey(
-        'attendance.Employee', on_delete=models.CASCADE, related_name='payroll_bonuses'
+        'attendance.Employee', on_delete=models.PROTECT, related_name='payroll_bonuses'
     )
     bonus_type = models.CharField(max_length=20, choices=BonusType.choices)
     reason = models.CharField(max_length=255)
@@ -464,7 +464,7 @@ class Deduction(models.Model):
         APPLIED = 'APPLIED', 'Applied'
 
     employee = models.ForeignKey(
-        'attendance.Employee', on_delete=models.CASCADE, related_name='payroll_deductions'
+        'attendance.Employee', on_delete=models.PROTECT, related_name='payroll_deductions'
     )
     deduction_type = models.CharField(max_length=30, choices=DeductionType.choices)
     reason = models.CharField(max_length=255)
@@ -501,7 +501,7 @@ class OvertimeRecord(models.Model):
         NIGHT = 'NIGHT', 'Night Shift'
 
     employee = models.ForeignKey(
-        'attendance.Employee', on_delete=models.CASCADE, related_name='payroll_overtime_records'
+        'attendance.Employee', on_delete=models.PROTECT, related_name='payroll_overtime_records'
     )
     period = models.ForeignKey(
         'PayrollPeriod', on_delete=models.CASCADE, related_name='overtime_records'
@@ -614,7 +614,7 @@ class Payroll(models.Model):
 
     period = models.ForeignKey(PayrollPeriod, on_delete=models.CASCADE, related_name='payrolls')
     employee = models.ForeignKey(
-        'attendance.Employee', on_delete=models.CASCADE, related_name='payrolls'
+        'attendance.Employee', on_delete=models.PROTECT, related_name='payrolls'
     )
     salary_profile = models.ForeignKey(
         SalaryProfile, on_delete=models.SET_NULL, null=True, blank=True, related_name='payrolls'
