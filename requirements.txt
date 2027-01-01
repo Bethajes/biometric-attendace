@@ -1,14 +1,46 @@
-Django==6.0.4
+# Every Python package of the server, for Python 3.12 or newer. This is the only list:
+# backend/requirements.txt points here. The versions are exact, so that a server gets
+# the packages that were tested, and gets a security fix as soon as it is written here.
+# To look for known security holes: pip-audit -r requirements.txt
+
+# Used by the application
+Django==6.0.11
+djangorestframework==3.18.3
 django-cors-headers==4.9.0
-djangorestframework==3.17.1
 channels==4.3.2
 channels-redis==4.3.0
 redis==8.0.1
-daphne==4.2.2
+daphne==4.2.3
 whitenoise==6.12.0
-python-dotenv==1.0.1
-psycopg2-binary==2.9.12
-requests>=2.31.0
-pyserial>=3.0
-Pillow>=10.0.0
-Pillow>=10.0.0
+python-dotenv==1.2.5
+psycopg2-binary==2.9.13
+Pillow==13.0.0
+pyserial==3.5
+requests==2.34.2
+
+# Needed by the packages above
+asgiref==3.14.0
+attrs==26.2.0
+autobahn==26.12.1
+Automat==25.4.16
+cbor2==6.4.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+constantly==23.10.4
+cryptography==51.0.1
+hyperlink==21.0.0
+idna==3.22
+Incremental==24.11.0
+msgpack==1.2.4
+packaging==26.4
+pycparser==3.12
+pyOpenSSL==26.5.1
+service-identity==26.1.0
+sqlparse==0.6.1
+Twisted==26.10.0
+txaio==26.12.1
+typing_extensions==4.16.0
+ujson==6.1.0
+urllib3==2.8.1
+zope.interface==8.7
