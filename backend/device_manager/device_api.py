@@ -15,6 +15,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from api.permissions import csrf_failure, refuse_json
 from attendance.models import (
     AttendanceLog,
     BiometricDevice,
@@ -61,6 +62,33 @@ def require_device_auth(view_func):
         request.device = device
         return view_func(request, *args, **kwargs)
     return wrapper
+
+
+def device_or_role(roles):
+    """Decorator for the older addresses that devices and people both use.
+
+    A device sends its own key as a Bearer token and ``request.device`` is set.
+    A person needs a session with one of ``roles`` and a CSRF token, and
+    ``request.device`` is None. Use it together with ``csrf_exempt``, because a
+    device has no cookie; the check for people is made here instead.
+    """
+    def decorator(view_func):
+        as_device = require_device_auth(view_func)
+
+        @functools.wraps(view_func)
+        def wrapper(request, *args, **kwargs):
+            if request.META.get('HTTP_AUTHORIZATION'):
+                return as_device(request, *args, **kwargs)
+            refusal = refuse_json(request, roles)
+            if refusal:
+                return refusal
+            reason = csrf_failure(request)
+            if reason:
+                return JsonResponse({'error': f'CSRF failed: {reason}'}, status=403)
+            request.device = None
+            return view_func(request, *args, **kwargs)
+        return wrapper
+    return decorator
 
 
 def require_pairing_code(view_func):

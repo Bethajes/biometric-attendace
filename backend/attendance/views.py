@@ -16,6 +16,9 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.generic import CreateView, DetailView, TemplateView, UpdateView
 from django.views.generic.list import ListView
 
+from api.permissions import HR_TEAM, PAYROLL_TEAM, RoleRequiredMixin, page_for
+from device_manager.device_api import device_or_role, require_device_auth
+
 from .forms import (
     AttendancePolicyForm,
     DepartmentForm,
@@ -72,7 +75,11 @@ class LegalPageView(TemplateView):
     template_name = 'landing/legal.html'
 
 
-class EnterpriseContextMixin:
+class EnterpriseContextMixin(RoleRequiredMixin):
+    """Base of every page that Django still renders. For HR and administrators
+    unless the page names other roles."""
+
+    allowed_roles = HR_TEAM
     page_title = ''
     active_nav = ''
 
@@ -571,91 +578,107 @@ class SystemSettingsView(EnterpriseContextMixin, TemplateView):
 
 @csrf_exempt
 def attendance_api(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            fp_id = data.get('fingerprint_id')
-            if fp_id is None:
-                return JsonResponse({'error': 'Missing fingerprint_id'}, status=400)
-
-            try:
-                employee = Employee.objects.select_related('department').get(fingerprint_id=fp_id)
-            except Employee.DoesNotExist:
-                logger.warning('Unregistered fingerprint attempt: %s', fp_id)
-                return JsonResponse({'error': 'Unregistered fingerprint', 'fingerprint_id': fp_id}, status=404)
-
-            engine = AttendanceEngine()
-            allowed, cooldown_msg = engine.is_scan_allowed(employee)
-            if not allowed:
-                return JsonResponse({'error': cooldown_msg, 'status': 'cooldown'}, status=429)
-
-            today = timezone.localdate()
-            last_scan = AttendanceLog.objects.filter(employee=employee, timestamp__date=today).order_by('-timestamp').first()
-            scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-            log_entry = AttendanceLog.objects.create(employee=employee, scan_type=scan_type)
-            record = engine.calculate_employee_day(employee, today)
-
-            # Broadcast to dashboard live activity WebSocket group
-            try:
-                from channels.layers import get_channel_layer
-                from asgiref.sync import async_to_sync
-                channel_layer = get_channel_layer()
-                if channel_layer:
-                    async_to_sync(channel_layer.group_send)(
-                        'dashboard_live_activity',
-                        {
-                            'type': 'dashboard.attendance.event',
-                            'device_id': 0,
-                            'device_name': 'Direct API',
-                            'fingerprint_id': fp_id,
-                            'employee_id': employee.id,
-                            'employee_name': employee.full_name,
-                            'organization_id': employee.organization_id or '',
-                            'department': employee.department.name if employee.department else 'Unassigned',
-                            'job_title': employee.job_title or '',
-                            'scan_type': scan_type,
-                            'status': record.status,
-                            'message': f'{scan_type} for {employee.full_name}',
-                            'timestamp': log_entry.timestamp.isoformat(),
-                        },
-                    )
-            except Exception:
-                logger.exception('Failed to broadcast dashboard live activity')
-
-            return JsonResponse({
-                'status': 'success',
-                'message': f"{'Goodbye' if scan_type == 'OUT' else 'Welcome'}, {employee.first_name}!",
-                'employee': {
-                    'id': employee.id,
-                    'name': employee.full_name,
-                    'organization_id': employee.organization_id,
-                    'department': employee.department.name if employee.department else 'N/A',
-                    'job_title': employee.job_title,
-                },
-                'scan_type': scan_type,
-                'attendance_status': record.status,
-                'timestamp': log_entry.timestamp.isoformat(),
-            }, status=201)
-        except json.JSONDecodeError:
-            return JsonResponse({'error': 'Invalid JSON format'}, status=400)
-        except Exception as exc:
-            logger.exception('Attendance API error')
-            return JsonResponse({'error': 'Internal server error', 'message': str(exc) if settings.DEBUG else 'Unexpected error'}, status=500)
-
+    """POST records a scan, for a device with its key or for HR. GET opens the web app."""
     if request.method == 'GET':
         return redirect('dashboard')
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    return _record_scan(request)
 
-    return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+@device_or_role(HR_TEAM)
+def _record_scan(request):
+    device = request.device
+    try:
+        data = json.loads(request.body)
+        fp_id = data.get('fingerprint_id')
+        if fp_id is None:
+            return JsonResponse({'error': 'Missing fingerprint_id'}, status=400)
+
+        try:
+            employee = Employee.objects.select_related('department').get(fingerprint_id=fp_id)
+        except Employee.DoesNotExist:
+            logger.warning('Unregistered fingerprint attempt: %s', fp_id)
+            return JsonResponse({'error': 'Unregistered fingerprint', 'fingerprint_id': fp_id}, status=404)
+
+        engine = AttendanceEngine()
+        allowed, cooldown_msg = engine.is_scan_allowed(employee)
+        if not allowed:
+            return JsonResponse({'error': cooldown_msg, 'status': 'cooldown'}, status=429)
+
+        today = timezone.localdate()
+        last_scan = AttendanceLog.objects.filter(employee=employee, timestamp__date=today).order_by('-timestamp').first()
+        scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
+        log_entry = AttendanceLog.objects.create(employee=employee, scan_type=scan_type, device=device)
+        record = engine.calculate_employee_day(employee, today)
+
+        # Broadcast to dashboard live activity WebSocket group
+        try:
+            from channels.layers import get_channel_layer
+            from asgiref.sync import async_to_sync
+            channel_layer = get_channel_layer()
+            if channel_layer:
+                async_to_sync(channel_layer.group_send)(
+                    'dashboard_live_activity',
+                    {
+                        'type': 'dashboard.attendance.event',
+                        'device_id': device.device_id if device else 0,
+                        'device_name': device.name if device else 'Direct API',
+                        'fingerprint_id': fp_id,
+                        'employee_id': employee.id,
+                        'employee_name': employee.full_name,
+                        'organization_id': employee.organization_id or '',
+                        'department': employee.department.name if employee.department else 'Unassigned',
+                        'job_title': employee.job_title or '',
+                        'scan_type': scan_type,
+                        'status': record.status,
+                        'message': f'{scan_type} for {employee.full_name}',
+                        'timestamp': log_entry.timestamp.isoformat(),
+                    },
+                )
+        except Exception:
+            logger.exception('Failed to broadcast dashboard live activity')
+
+        return JsonResponse({
+            'status': 'success',
+            'message': f"{'Goodbye' if scan_type == 'OUT' else 'Welcome'}, {employee.first_name}!",
+            'employee': {
+                'id': employee.id,
+                'name': employee.full_name,
+                'organization_id': employee.organization_id,
+                'department': employee.department.name if employee.department else 'N/A',
+                'job_title': employee.job_title,
+            },
+            'scan_type': scan_type,
+            'attendance_status': record.status,
+            'timestamp': log_entry.timestamp.isoformat(),
+        }, status=201)
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON format'}, status=400)
+    except Exception as exc:
+        logger.exception('Attendance API error')
+        return JsonResponse({'error': 'Internal server error', 'message': str(exc) if settings.DEBUG else 'Unexpected error'}, status=500)
+
+
+def _enrollments_for(request):
+    """HR works with every request. A device sees only its own, and those that
+    no device has taken yet."""
+    requests = EnrollmentRequest.objects.select_related('employee')
+    if request.device:
+        requests = requests.filter(Q(device__isnull=True) | Q(device=request.device))
+    return requests
 
 
 @csrf_exempt
+@require_device_auth
 def enrollment_next_api(request):
+    """The next waiting enrollment. Reading it also takes it, so only a device may."""
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
     with transaction.atomic():
         enrollment_request = (
-            EnrollmentRequest.objects.select_related('employee')
+            _enrollments_for(request)
             .filter(status=EnrollmentRequest.Status.PENDING)
             .order_by('requested_at')
             .first()
@@ -664,7 +687,8 @@ def enrollment_next_api(request):
             return JsonResponse({'status': 'idle'})
         enrollment_request.status = EnrollmentRequest.Status.DISPATCHED
         enrollment_request.dispatched_at = timezone.now()
-        enrollment_request.save(update_fields=['status', 'dispatched_at'])
+        enrollment_request.device = request.device
+        enrollment_request.save(update_fields=['status', 'dispatched_at', 'device'])
 
     return JsonResponse({
         'status': 'ok',
@@ -679,11 +703,12 @@ def enrollment_next_api(request):
 
 
 @csrf_exempt
+@device_or_role(HR_TEAM)
 def enrollment_complete_api(request, request_id):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
-    enrollment_request = get_object_or_404(EnrollmentRequest.objects.select_related('employee'), pk=request_id)
+    enrollment_request = get_object_or_404(_enrollments_for(request), pk=request_id)
     enrollment_request.employee.fingerprint_id = enrollment_request.fingerprint_id
     enrollment_request.employee.save(update_fields=['fingerprint_id'])
     enrollment_request.status = EnrollmentRequest.Status.COMPLETED
@@ -694,11 +719,12 @@ def enrollment_complete_api(request, request_id):
 
 
 @csrf_exempt
+@device_or_role(HR_TEAM)
 def enrollment_fail_api(request, request_id):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
-    enrollment_request = get_object_or_404(EnrollmentRequest, pk=request_id)
+    enrollment_request = get_object_or_404(_enrollments_for(request), pk=request_id)
     try:
         payload = json.loads(request.body or '{}')
     except json.JSONDecodeError:
@@ -713,6 +739,7 @@ def enrollment_fail_api(request, request_id):
 # Enrollment scanning page (real-time WebSocket UI)
 # ---------------------------------------------------------------------------
 
+@page_for(HR_TEAM)
 def enroll_scan_view(request, enrollment_id):
     """Rendering the real-time fingerprint scanning page."""
     enrollment = get_object_or_404(
@@ -773,23 +800,6 @@ class OvertimeRequestCreateView(EnterpriseContextMixin, CreateView):
 
 class OvertimeRequestUpdateView(OvertimeRequestCreateView, UpdateView):
     page_title = 'Edit Overtime Request'
-
-
-@csrf_exempt
-def overtime_approve_api(request, pk):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-    overtime = get_object_or_404(OvertimeRequest, pk=pk)
-    data = json.loads(request.body or '{}')
-    action = data.get('action', '')
-    if action == 'approve':
-        overtime.status = OvertimeRequest.Status.APPROVED
-        overtime.approved_minutes = data.get('approved_minutes', overtime.requested_minutes)
-        overtime.approved_by = request.user if request.user.is_authenticated else None
-    elif action == 'reject':
-        overtime.status = OvertimeRequest.Status.REJECTED
-    overtime.save(update_fields=['status', 'approved_minutes', 'approved_by'])
-    return JsonResponse({'status': 'ok', 'new_status': overtime.status})
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +983,7 @@ class SmartLogoutView(LogoutView):
 
 
 class TimeTrackingDashboardView(EnterpriseContextMixin, TemplateView):
+    allowed_roles = PAYROLL_TEAM
     template_name = 'attendance/time_tracking_dashboard.html'
     page_title = 'Time Tracking Dashboard'
     active_nav = 'time_tracking'
@@ -1012,6 +1023,7 @@ class TimeTrackingDashboardView(EnterpriseContextMixin, TemplateView):
 
 
 class TimeTrackingEmployeeDetailView(EnterpriseContextMixin, DetailView):
+    allowed_roles = PAYROLL_TEAM
     model = Employee
     template_name = 'attendance/time_tracking_detail.html'
     page_title = 'Time Tracking'
@@ -1083,6 +1095,7 @@ class TimeTrackingEmployeeDetailView(EnterpriseContextMixin, DetailView):
 
 
 class TimeTrackingMonthlySummaryView(EnterpriseContextMixin, DetailView):
+    allowed_roles = PAYROLL_TEAM
     model = Employee
     template_name = 'attendance/time_tracking_monthly.html'
     page_title = 'Monthly Time Summary'
@@ -1130,6 +1143,7 @@ class TimeTrackingMonthlySummaryView(EnterpriseContextMixin, DetailView):
 
 
 class TimeTrackingAuditTrailView(EnterpriseContextMixin, DetailView):
+    allowed_roles = PAYROLL_TEAM
     model = Employee
     template_name = 'attendance/time_tracking_audit.html'
     page_title = 'Audit Trail'

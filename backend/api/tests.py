@@ -3,7 +3,7 @@
 from datetime import datetime, time
 from decimal import Decimal
 
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 from django.test import Client, TestCase
 from django.utils import timezone
 
@@ -22,6 +22,13 @@ from payroll.forms import compute_salary
 from payroll.models import PayrollPeriod, SalaryProfile
 
 from .views import WEEKDAY_KEYS
+
+
+def hr_user(username):
+    """A person in the HR group, without staff rights."""
+    user = User.objects.create_user(username, password='secret123')
+    user.groups.add(Group.objects.get_or_create(name='HR')[0])
+    return user
 
 
 class ApiAuthTests(TestCase):
@@ -79,7 +86,7 @@ class ApiAuthTests(TestCase):
 class AttendanceScanApiTests(TestCase):
     def setUp(self):
         self.client = Client(SERVER_NAME='localhost')
-        self.user = User.objects.create_user('hr2', password='secret123')
+        self.user = hr_user('hr2')
         self.client.force_login(self.user)
 
         self.device = BiometricDevice.objects.create(
@@ -199,7 +206,7 @@ class AttendanceScanApiTests(TestCase):
 class EnrollmentApiTests(TestCase):
     def setUp(self):
         self.client = Client(SERVER_NAME='localhost')
-        self.user = User.objects.create_user('hr3', password='secret123')
+        self.user = hr_user('hr3')
         self.client.force_login(self.user)
         self.device = BiometricDevice.objects.create(
             device_id='SA-TEST02',
@@ -245,7 +252,7 @@ class EnrollmentApiTests(TestCase):
 class EmployeeApiTests(TestCase):
     def setUp(self):
         self.client = Client(SERVER_NAME='localhost')
-        self.user = User.objects.create_user('hr4', password='secret123')
+        self.user = hr_user('hr4')
         self.client.force_login(self.user)
         self.employee = Employee.objects.create(
             organization_id='EMP-003',
@@ -271,8 +278,6 @@ class EmployeeApiTests(TestCase):
 
     def test_cannot_set_fingerprint_id_directly(self):
         """fingerprint_id is read-only; enrollment flow assigns it server-side."""
-        self.user.is_staff = True
-        self.user.save()
         response = self.client.post(
             '/api/employees/',
             data={
@@ -288,7 +293,11 @@ class EmployeeApiTests(TestCase):
         self.assertIsNone(response.json()['fingerprint_id'])
 
     def test_write_requires_hr_or_admin(self):
-        """Plain authenticated users may read but not mutate master data."""
+        """Payroll may read the employees that it pays, but not add one."""
+        payroll = User.objects.create_user('pay4', password='secret123')
+        payroll.groups.add(Group.objects.create(name='Payroll'))
+        self.client.force_login(payroll)
+        self.assertEqual(self.client.get('/api/employees/').status_code, 200)
         response = self.client.post(
             '/api/employees/',
             data={

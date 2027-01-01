@@ -1,7 +1,8 @@
 """Web Serial browser API endpoints.
 
 These endpoints are called directly from the browser via the Web Serial bridge.
-They use session authentication (CSRF + Django session) instead of Bearer tokens.
+They use session authentication (CSRF + Django session) instead of Bearer tokens,
+and only HR and administrators may use them.
 The browser reads the Arduino serial and relays parsed events to these endpoints.
 """
 
@@ -12,9 +13,9 @@ import uuid
 from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from api.permissions import HR_TEAM, json_for
 from attendance.models import (
     AttendanceLog,
     BiometricDevice,
@@ -25,13 +26,6 @@ from attendance.models import (
 )
 
 logger = logging.getLogger('device_manager.webserial_api')
-
-
-def _require_auth(request):
-    """Return None on success, or a JsonResponse error on failure."""
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-    return None
 
 
 def _get_device(device_id):
@@ -46,18 +40,14 @@ def _get_device(device_id):
 # Web Serial Pairing — bind Arduino to this device record
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_pair(request):
     """Complete Web Serial pairing: mark device as online from browser.
 
     Expects JSON:
         { "device_id": 42, "port_info": "CH340" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -105,18 +95,14 @@ def api_webserial_pair(request):
 # Attendance — fingerprint scan from Web Serial
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_attendance(request):
     """Receive a fingerprint scan from the Web Serial bridge.
 
     Expects JSON:
         { "device_id": 42, "fingerprint_id": 7, "event_id": "unique-id" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -264,8 +250,8 @@ def api_webserial_attendance(request):
 # Enrollment complete — from Web Serial bridge
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_enrollment_complete(request):
     """Report successful enrollment from Web Serial bridge.
 
@@ -275,10 +261,6 @@ def api_webserial_enrollment_complete(request):
     Expects JSON:
         { "device_id": 42, "fingerprint_id": 7, "employee_id": 5 }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -369,18 +351,14 @@ def api_webserial_enrollment_complete(request):
 # Enrollment failure — from Web Serial bridge
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_enrollment_fail(request):
     """Report enrollment failure from Web Serial bridge.
 
     Expects JSON:
         { "device_id": 42, "message": "error description" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -426,8 +404,8 @@ def api_webserial_enrollment_fail(request):
 # Heartbeat — keep device alive from Web Serial bridge
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_heartbeat(request):
     """Receive status update from Web Serial bridge.
 
@@ -435,10 +413,6 @@ def api_webserial_heartbeat(request):
         { "device_id": 42, "firmware_version": "1.0.0",
           "template_count": 10, "mode": "ATTENDANCE" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -513,18 +487,14 @@ def api_webserial_heartbeat(request):
 # Raw message relay
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_raw(request):
     """Receive a raw Arduino message from Web Serial bridge.
 
     Expects JSON:
         { "device_id": 42, "message": "INFO:System ready" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -553,18 +523,14 @@ def api_webserial_raw(request):
 # Error relay
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_error(request):
     """Receive an error from Web Serial bridge.
 
     Expects JSON:
         { "device_id": 42, "message": "Sensor not found" }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -595,8 +561,8 @@ def api_webserial_error(request):
 # Send command to Arduino via Web Serial bridge
 # ──────────────────────────────────────────────────────────────────────
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_webserial_command(request):
     """Queue a command for the Arduino via Web Serial bridge.
 
@@ -606,10 +572,6 @@ def api_webserial_command(request):
     Expects JSON:
         { "device_id": 42, "command": "ENROLL", "payload": {"fingerprint_id": 7} }
     """
-    err = _require_auth(request)
-    if err:
-        return err
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
