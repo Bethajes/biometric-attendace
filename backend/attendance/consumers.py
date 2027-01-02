@@ -1,9 +1,49 @@
 import json
 import logging
 
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
+from attendance.models import BiometricDevice, EnrollmentRequest
+from organizations.access import organizations_of, visible
+
+from .services.live import groups_for
+
 logger = logging.getLogger('attendance.consumers')
+
+#: Sent when the person may not see what the address names.
+NOT_FOUND = 4404
+
+
+@database_sync_to_async
+def visible_row(scope, model, pk):
+    """Whether the person behind this connection may see this row."""
+    return visible(scope['user'], model).filter(pk=pk).exists()
+
+
+@database_sync_to_async
+def feed_groups(scope, feed):
+    return groups_for(feed, organizations_of(scope['user']))
+
+
+class FeedConsumer(AsyncWebsocketConsumer):
+    """A feed with one group for each organization."""
+
+    feed = ''
+    groups_joined = ()
+
+    async def connect(self):
+        self.groups_joined = await feed_groups(self.scope, self.feed)
+        for group in self.groups_joined:
+            await self.channel_layer.group_add(group, self.channel_name)
+        await self.accept()
+
+    async def disconnect(self, close_code):
+        for group in self.groups_joined:
+            await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def receive(self, text_data):
+        pass
 
 
 class DeviceEventConsumer(AsyncWebsocketConsumer):
@@ -12,11 +52,13 @@ class DeviceEventConsumer(AsyncWebsocketConsumer):
     async def connect(self):
         self.device_id = self.scope['url_route']['kwargs']['device_id']
         self.group_name = f'device_{self.device_id}'
+        if not await visible_row(self.scope, BiometricDevice, self.device_id):
+            await self.close(NOT_FOUND)
+            return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
         await self.accept()
 
-        from attendance.models import BiometricDevice
         device = await self._get_device()
         if device:
             await self.send(text_data=json.dumps({
@@ -77,7 +119,6 @@ class DeviceEventConsumer(AsyncWebsocketConsumer):
 
     async def _get_device(self):
         from asgiref.sync import sync_to_async
-        from attendance.models import BiometricDevice
         try:
             device = await sync_to_async(
                 BiometricDevice.objects.filter(pk=self.device_id).values(
@@ -95,12 +136,14 @@ class EnrollmentProgressConsumer(AsyncWebsocketConsumer):
     async def connect(self):
         self.enrollment_id = self.scope['url_route']['kwargs']['enrollment_id']
         self.group_name = f'enrollment_{self.enrollment_id}'
+        if not await visible_row(self.scope, EnrollmentRequest, self.enrollment_id):
+            await self.close(NOT_FOUND)
+            return
 
         await self.channel_layer.group_add(self.group_name, self.channel_name)
         await self.accept()
 
         from asgiref.sync import sync_to_async
-        from attendance.models import EnrollmentRequest
         try:
             enrollment = await sync_to_async(
                 EnrollmentRequest.objects.filter(pk=self.enrollment_id).values(
@@ -148,19 +191,10 @@ class EnrollmentProgressConsumer(AsyncWebsocketConsumer):
         }))
 
 
-class DeviceDashboardConsumer(AsyncWebsocketConsumer):
+class DeviceDashboardConsumer(FeedConsumer):
     """Broadcasts device-wide events to the device dashboard page."""
 
-    async def connect(self):
-        self.group_name = 'device_dashboard'
-        await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
-
-    async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.group_name, self.channel_name)
-
-    async def receive(self, text_data):
-        pass
+    feed = 'device_dashboard'
 
     async def dashboard_device_event(self, event):
         await self.send(text_data=json.dumps({
@@ -191,19 +225,10 @@ class DeviceDashboardConsumer(AsyncWebsocketConsumer):
         }))
 
 
-class DashboardLiveActivityConsumer(AsyncWebsocketConsumer):
+class DashboardLiveActivityConsumer(FeedConsumer):
     """Pushes real-time attendance scans to the main dashboard table."""
 
-    async def connect(self):
-        self.group_name = 'dashboard_live_activity'
-        await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
-
-    async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.group_name, self.channel_name)
-
-    async def receive(self, text_data):
-        pass
+    feed = 'dashboard_live_activity'
 
     async def dashboard_attendance_event(self, event):
         await self.send(text_data=json.dumps({

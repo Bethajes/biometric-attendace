@@ -15,10 +15,9 @@ from types import SimpleNamespace
 
 from django.contrib.auth import authenticate, login, logout
 from django.db import transaction
-from django.db.models import Count, Max, Q, Sum
+from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
@@ -47,7 +46,18 @@ from attendance.models import (
     Shift,
 )
 from attendance.services.attendance_engine import AttendanceEngine
+from attendance.services.audit import APPROVE, CREATE, DELETE, REJECT, UPDATE, record_audit, snapshot
 from attendance.services.employee_removal import EmployeeHasRecords, delete_employee
+from attendance.services.ingestion import REPEATED, accept, ingest_scan
+from attendance.services.scan_messages import ScanDetailsError, scan_details, scan_refusal
+from device_manager.services.enrollment import EnrollmentRefused, start_enrollment
+from organizations.access import (
+    CHOOSE_ORGANIZATION,
+    has_several_organizations,
+    home_organization,
+    organizations_for_scan,
+    visible,
+)
 from organizations.models import Company, Department
 from payroll.models import (
     Allowance,
@@ -194,25 +204,25 @@ def dashboard_stats(request):
     today = timezone.localdate()
     start_week = today - timezone.timedelta(days=today.weekday())
 
-    records_today = AttendanceRecord.objects.filter(date=today)
-    if not records_today.exists() and AttendanceLog.objects.filter(timestamp__date=today).exists():
-        AttendanceEngine().calculate_date(today)
-        records_today = AttendanceRecord.objects.filter(date=today)
+    records_today = visible(request, AttendanceRecord).filter(date=today)
+    if not records_today.exists() and visible(request, AttendanceLog).filter(timestamp__date=today).exists():
+        AttendanceEngine().calculate_date(today, visible(request, Employee))
+        records_today = visible(request, AttendanceRecord).filter(date=today)
 
-    recent_logs = AttendanceLog.objects.select_related(
+    recent_logs = visible(request, AttendanceLog).select_related(
         'employee', 'employee__department',
     ).order_by('-timestamp')[:8]
 
     return Response({
         'today': today.isoformat(),
-        'employee_count': Employee.objects.filter(
+        'employee_count': visible(request, Employee).filter(
             employment_status=Employee.EmploymentStatus.ACTIVE,
         ).count(),
-        'department_count': Department.objects.filter(is_active=True).count(),
+        'department_count': visible(request, Department).filter(is_active=True).count(),
         'present_count': records_today.filter(status__in=PRESENT_STATUSES).count(),
         'late_count': records_today.filter(status=AttendanceRecord.Status.LATE).count(),
         'absent_count': records_today.filter(status=AttendanceRecord.Status.ABSENT).count(),
-        'weekly_overtime_minutes': AttendanceRecord.objects.filter(
+        'weekly_overtime_minutes': visible(request, AttendanceRecord).filter(
             date__gte=start_week,
         ).aggregate(total=Sum('overtime_minutes'))['total'] or 0,
         'status_breakdown': list(
@@ -228,7 +238,7 @@ def dashboard_stats(request):
                 'is_read': n.is_read,
                 'created_at': n.created_at.isoformat(),
             }
-            for n in Notification.objects.order_by('-created_at')[:5]
+            for n in visible(request, Notification).order_by('-created_at')[:5]
         ],
     })
 
@@ -238,7 +248,7 @@ def dashboard_stats(request):
 def live_activity(request):
     """Recent scan feed used by the dashboard live panel."""
     limit = min(int(request.query_params.get('limit', 15)), 50)
-    logs = AttendanceLog.objects.select_related(
+    logs = visible(request, AttendanceLog).select_related(
         'employee', 'employee__department',
     ).order_by('-timestamp')[:limit]
     return Response({'logs': AttendanceLogSerializer(logs, many=True).data})
@@ -252,7 +262,7 @@ def live_activity(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def employees(request):
     if request.method == 'GET':
-        qs = Employee.objects.select_related('department').all()
+        qs = visible(request, Employee).select_related('department').all()
         query = request.query_params.get('q', '').strip() or request.query_params.get('search', '').strip()
         if query:
             condition = Q()
@@ -285,7 +295,7 @@ def employees(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def employee_detail(request, pk):
     try:
-        employee = Employee.objects.select_related('department', 'team', 'manager').get(pk=pk)
+        employee = visible(request, Employee).select_related('department', 'team', 'manager').get(pk=pk)
     except Employee.DoesNotExist:
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -306,8 +316,8 @@ def employee_detail(request, pk):
 
         # Today-at-a-glance for the profile Overview tab (read-only; the day is
         # recalculated through the production engine only when scans exist).
-        record = AttendanceRecord.objects.filter(employee=employee, date=today).first()
-        has_scans_today = AttendanceLog.objects.filter(
+        record = visible(request, AttendanceRecord).filter(employee=employee, date=today).first()
+        has_scans_today = visible(request, AttendanceLog).filter(
             employee=employee, timestamp__date=today,
         ).exists()
         if not record and has_scans_today:
@@ -317,7 +327,7 @@ def employee_detail(request, pk):
             start_dt, end_dt = engine.shift_window(today, schedule)
             expected_minutes = max(0, int((end_dt - start_dt).total_seconds() // 60))
         last_log = (
-            AttendanceLog.objects.select_related('device')
+            visible(request, AttendanceLog).select_related('device')
             .filter(employee=employee).order_by('-timestamp').first()
         )
         data['today'] = {
@@ -345,7 +355,9 @@ def employee_detail(request, pk):
         return Response(serializer.data)
 
     try:
-        delete_employee(employee)
+        with transaction.atomic():
+            record_audit(request, DELETE, employee)
+            delete_employee(employee)
     except EmployeeHasRecords as error:
         return Response({'error': str(error)}, status=status.HTTP_409_CONFLICT)
     return Response(status=status.HTTP_204_NO_CONTENT)
@@ -355,25 +367,26 @@ def employee_detail(request, pk):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def departments(request):
     if request.method == 'POST':
-        payload = dict(request.data)
+        payload = request.data.copy()
         if not payload.get('company'):
-            first_company = Company.objects.first()
-            if not first_company:
+            if not Company.objects.exists():
                 return Response(
                     {'error': 'Create a company in Django admin before adding departments.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            payload['company'] = first_company.id
+            company = home_organization(request.user)
+            if company:
+                payload['company'] = company.pk
         serializer = DepartmentSerializer(data=payload, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
-    qs = Department.objects.annotate(
+    qs = visible(request, Department).annotate(
         employee_count=Count('employee'),
     ).filter(is_active=True).order_by('name')
     include_inactive = request.query_params.get('include_inactive') == 'true'
     if include_inactive:
-        qs = Department.objects.annotate(employee_count=Count('employee')).order_by('name')
+        qs = visible(request, Department).annotate(employee_count=Count('employee')).order_by('name')
     return Response({'results': DepartmentSerializer(qs, many=True).data})
 
 
@@ -381,7 +394,7 @@ def departments(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def department_detail(request, pk):
     try:
-        department = Department.objects.annotate(employee_count=Count('employee')).get(pk=pk)
+        department = visible(request, Department).annotate(employee_count=Count('employee')).get(pk=pk)
     except Department.DoesNotExist:
         return Response({'error': 'Department not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -397,6 +410,7 @@ def department_detail(request, pk):
         return Response(serializer.data)
     department.is_active = False
     department.save(update_fields=['is_active', 'updated_at'])
+    record_audit(request, UPDATE, department, changes={'is_active': {'before': True, 'after': False}})
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -407,7 +421,7 @@ def department_detail(request, pk):
 @api_view(['GET'])
 @permission_classes([allow(read=HR_TEAM)])
 def devices(request):
-    qs = BiometricDevice.objects.select_related('organization').all()
+    qs = visible(request, BiometricDevice).select_related('organization').all()
     conn = request.query_params.get('connection')
     if conn == 'online':
         qs = qs.filter(status=BiometricDevice.Status.ONLINE)
@@ -420,7 +434,7 @@ def devices(request):
 @permission_classes([allow(read=HR_TEAM, write=HR_TEAM)])
 def device_detail(request, pk):
     try:
-        device = BiometricDevice.objects.select_related('organization').get(pk=pk)
+        device = visible(request, BiometricDevice).select_related('organization').get(pk=pk)
     except BiometricDevice.DoesNotExist:
         return Response({'error': 'Device not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -429,6 +443,7 @@ def device_detail(request, pk):
         data = {key: value for key, value in request.data.items() if key in allowed}
         if not data:
             return Response({'error': 'No editable fields provided.'}, status=status.HTTP_400_BAD_REQUEST)
+        before = snapshot(device)
         for field, value in data.items():
             setattr(device, field, value)
         if data.get('is_active') is False and device.status != BiometricDevice.Status.DISABLED:
@@ -436,6 +451,7 @@ def device_detail(request, pk):
         elif data.get('is_active') is True and device.status == BiometricDevice.Status.DISABLED:
             device.status = BiometricDevice.Status.OFFLINE
         device.save()
+        record_audit(request, UPDATE, device, before=before)
         DeviceEvent.objects.create(
             device=device,
             event_type=DeviceEvent.EventType.DEVICE_STATUS,
@@ -461,35 +477,6 @@ def device_detail(request, pk):
 # Attendance scan — browser Web Serial relay
 # ---------------------------------------------------------------------------
 
-def _broadcast_scan(device, employee, fingerprint_id, scan_type, log_entry, record):
-    """Mirror the existing WebSocket live-activity broadcast."""
-    try:
-        from channels.layers import get_channel_layer
-        from asgiref.sync import async_to_sync
-        channel_layer = get_channel_layer()
-        if channel_layer:
-            async_to_sync(channel_layer.group_send)(
-                'dashboard_live_activity',
-                {
-                    'type': 'dashboard.attendance.event',
-                    'device_id': device.device_id if device else 0,
-                    'device_name': device.name if device else 'Direct API',
-                    'fingerprint_id': fingerprint_id,
-                    'employee_id': employee.id,
-                    'employee_name': employee.full_name,
-                    'organization_id': employee.organization_id or '',
-                    'department': employee.department.name if employee.department else 'Unassigned',
-                    'job_title': employee.job_title or '',
-                    'scan_type': scan_type,
-                    'status': record.status,
-                    'message': f'{scan_type} for {employee.full_name}',
-                    'timestamp': log_entry.timestamp.isoformat(),
-                },
-            )
-    except Exception:
-        logger.exception('Failed to broadcast dashboard live activity')
-
-
 @api_view(['POST'])
 @permission_classes([allow(write=HR_TEAM)])
 def attendance_scan(request):
@@ -499,21 +486,10 @@ def attendance_scan(request):
     Django resolves the employee, applies cooldown policy, decides
     check-in vs check-out, recalculates the day and persists everything.
     """
-    fingerprint_id = request.data.get('fingerprint_id')
-    if fingerprint_id is None:
-        return Response({'error': 'fingerprint_id is required'}, status=status.HTTP_400_BAD_REQUEST)
     try:
-        fingerprint_id = int(fingerprint_id)
-    except (TypeError, ValueError):
-        return Response({'error': 'fingerprint_id must be a number'}, status=status.HTTP_400_BAD_REQUEST)
-
-    event_timestamp = timezone.now()
-    if request.data.get('timestamp'):
-        event_timestamp = parse_datetime(str(request.data.get('timestamp')))
-        if not event_timestamp:
-            return Response({'error': 'Invalid timestamp'}, status=status.HTTP_400_BAD_REQUEST)
-        if timezone.is_naive(event_timestamp):
-            event_timestamp = timezone.make_aware(event_timestamp)
+        scan = scan_details(request.data)
+    except ScanDetailsError as error:
+        return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
 
     device = None
     device_identifier = request.data.get('device_id')
@@ -521,7 +497,7 @@ def attendance_scan(request):
         device_q = Q(device_id=str(device_identifier))
         if str(device_identifier).isdigit():
             device_q |= Q(pk=int(device_identifier))
-        device = BiometricDevice.objects.filter(device_q).first()
+        device = visible(request, BiometricDevice).filter(device_q).first()
         if not device:
             return Response({'error': 'Device not found'}, status=status.HTTP_404_NOT_FOUND)
         if device.status == BiometricDevice.Status.DISABLED:
@@ -530,146 +506,23 @@ def attendance_scan(request):
         device.save(update_fields=['last_seen_at'])
 
     event_id = request.data.get('event_id')
-    if event_id and device:
-        duplicate = DeviceEvent.objects.filter(
-            device=device,
-            event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-            payload__event_id=event_id,
-        ).exists()
-        if duplicate:
-            return Response({'status': 'duplicate', 'message': 'Event already processed'})
-
-    employee_qs = Employee.objects.select_related('department')
-    employee_id = request.data.get('employee_id')
-    try:
-        if employee_id:
-            employee = employee_qs.get(pk=employee_id)
-            if employee.fingerprint_id != fingerprint_id:
-                raw_event = BiometricScanEvent.objects.create(
-                    employee=employee,
-                    device=device,
-                    fingerprint_id=fingerprint_id,
-                    timestamp=event_timestamp,
-                    event_type=BiometricScanEvent.EventType.ERROR,
-                    processed=False,
-                    payload=dict(request.data),
-                    error_message='Fingerprint does not match the supplied employee.',
-                )
-                return Response(
-                    {
-                        'success': False,
-                        'error': 'Fingerprint does not match employee',
-                        'scan_event_id': raw_event.id,
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-        else:
-            employee = employee_qs.get(fingerprint_id=fingerprint_id)
-    except Employee.DoesNotExist:
-        logger.warning('Unknown fingerprint %s via SPA scan API', fingerprint_id)
-        raw_event = BiometricScanEvent.objects.create(
-            device=device,
-            fingerprint_id=fingerprint_id,
-            timestamp=event_timestamp,
-            event_type=BiometricScanEvent.EventType.UNKNOWN,
-            processed=False,
-            payload=dict(request.data),
-            error_message='Fingerprint not registered',
-        )
-        if device:
-            DeviceEvent.objects.create(
-                device=device,
-                event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-                message=f'Unknown fingerprint_id={fingerprint_id} (SPA)',
-                fingerprint_id=fingerprint_id,
-                payload={'event_id': event_id or '', 'source': 'spa'},
-            )
-        return Response(
-            {
-                'success': False,
-                'error': 'Fingerprint not registered',
-                'fingerprint_id': fingerprint_id,
-                'scan_event_id': raw_event.id,
-            },
-            status=status.HTTP_404_NOT_FOUND,
-        )
+    result = ingest_scan(
+        device=device, organizations=organizations_for_scan(request, device),
+        payload=dict(request.data), employee_id=request.data.get('employee_id'), source='SPA', **scan,
+    )
+    raw_event = result.event
+    refusal = scan_refusal(result)
+    if refusal:
+        body, code = refusal
+        if result.outcome == REPEATED:
+            return Response(body)
+        if raw_event.reason == 'employee_mismatch':
+            body, code = {'error': 'Fingerprint does not match employee'}, status.HTTP_400_BAD_REQUEST
+        return Response({'success': False, **body, 'scan_event_id': raw_event.id}, status=code)
 
     engine = AttendanceEngine()
-    allowed, cooldown_msg = engine.is_scan_allowed(employee)
-    if not allowed:
-        raw_event = BiometricScanEvent.objects.create(
-            employee=employee,
-            device=device,
-            fingerprint_id=fingerprint_id,
-            timestamp=event_timestamp,
-            event_type=BiometricScanEvent.EventType.DUPLICATE,
-            processed=False,
-            payload=dict(request.data),
-            error_message=cooldown_msg,
-        )
-        return Response(
-            {
-                'success': False,
-                'error': cooldown_msg,
-                'status': 'cooldown',
-                'scan_event_id': raw_event.id,
-            },
-            status=status.HTTP_429_TOO_MANY_REQUESTS,
-        )
-
-    today = timezone.localdate(event_timestamp)
-    last_scan = (
-        AttendanceLog.objects.filter(employee=employee, timestamp__date=today)
-        .order_by('-timestamp')
-        .first()
-    )
-    scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-
-    log_entry = AttendanceLog.objects.create(
-        employee=employee,
-        scan_type=scan_type,
-        biometric_method=AttendanceLog.BiometricMethod.FINGERPRINT,
-        verification_status=AttendanceLog.VerificationStatus.VERIFIED,
-        fingerprint_id=fingerprint_id,
-        device=device,
-        source=AttendanceLog.ScanSource.BIOMETRIC,
-    )
-    if log_entry.timestamp != event_timestamp:
-        AttendanceLog.objects.filter(pk=log_entry.pk).update(timestamp=event_timestamp)
-        log_entry.timestamp = event_timestamp
-
-    record = engine.calculate_employee_day(employee, today)
-    raw_event = BiometricScanEvent.objects.create(
-        employee=employee,
-        device=device,
-        fingerprint_id=fingerprint_id,
-        timestamp=event_timestamp,
-        event_type=(
-            BiometricScanEvent.EventType.CHECK_OUT
-            if scan_type == 'OUT'
-            else BiometricScanEvent.EventType.CHECK_IN
-        ),
-        processed=True,
-        attendance_log=log_entry,
-        payload=dict(request.data),
-    )
-
-    _broadcast_scan(device, employee, fingerprint_id, scan_type, log_entry, record)
-
-    if device:
-        DeviceEvent.objects.create(
-            device=device,
-            employee=employee,
-            event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-            message=f'{scan_type} for {employee.full_name} (SPA) status={record.status}',
-            fingerprint_id=fingerprint_id,
-            payload={
-                'event_id': event_id or '',
-                'scan_type': scan_type,
-                'status': record.status,
-                'source': 'spa',
-            },
-        )
+    employee, log_entry, record, scan_type = result.employee, result.log, result.record, result.scan_type
+    today = timezone.localdate(log_entry.timestamp)
 
     shift_start = None
     if record.shift:
@@ -720,8 +573,8 @@ def attendance_scan(request):
         'timestamp': log_entry.timestamp.isoformat(),
         'attendance': {
             'date': record.date.isoformat(),
-            'check_in': record.first_check_in.time().isoformat(timespec='seconds') if record.first_check_in else None,
-            'check_out': record.last_check_out.time().isoformat(timespec='seconds') if record.last_check_out else None,
+            'check_in': timezone.localtime(record.first_check_in).time().isoformat(timespec='seconds') if record.first_check_in else None,
+            'check_out': timezone.localtime(record.last_check_out).time().isoformat(timespec='seconds') if record.last_check_out else None,
             'worked_hours': float((Decimal(record.worked_minutes) / Decimal('60')).quantize(Decimal('0.01'))),
             'late_minutes': record.minutes_late,
             'overtime_minutes': record.overtime_minutes,
@@ -729,7 +582,7 @@ def attendance_scan(request):
         },
         'verification': {
             'scan_received': persisted,
-            'attendance_saved': persisted and AttendanceRecord.objects.filter(
+            'attendance_saved': persisted and visible(request, AttendanceRecord).filter(
                 employee=employee, date=today,
             ).exists(),
             'employee_id': log_entry.employee_id,
@@ -751,7 +604,7 @@ def attendance_scan(request):
 @api_view(['GET'])
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def attendance_records(request):
-    qs = AttendanceRecord.objects.select_related(
+    qs = visible(request, AttendanceRecord).select_related(
         'employee', 'employee__department', 'shift',
     ).all()
     emp_status = request.query_params.get('status')
@@ -780,7 +633,7 @@ def attendance_records(request):
 @api_view(['GET'])
 @permission_classes([allow(read=HR_TEAM)])
 def attendance_scan_events(request):
-    qs = BiometricScanEvent.objects.select_related(
+    qs = visible(request, BiometricScanEvent).select_related(
         'employee', 'employee__department', 'device', 'attendance_log',
     ).all()
     processed = request.query_params.get('processed')
@@ -818,8 +671,8 @@ def enrollment_start(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    employee = Employee.objects.filter(pk=employee_id).first()
-    device = BiometricDevice.objects.filter(pk=device_id).first()
+    employee = visible(request, Employee).filter(pk=employee_id).first()
+    device = visible(request, BiometricDevice).filter(pk=device_id).first()
     if not employee or not device:
         return Response(
             {'error': 'Employee or device not found'},
@@ -828,33 +681,19 @@ def enrollment_start(request):
     if device.status == BiometricDevice.Status.DISABLED:
         return Response({'error': 'Device is disabled'}, status=status.HTTP_403_FORBIDDEN)
 
-    active = EnrollmentRequest.objects.filter(
-        employee=employee,
-        status__in=[
-            EnrollmentRequest.Status.PENDING,
-            EnrollmentRequest.Status.DISPATCHED,
-            EnrollmentRequest.Status.IN_PROGRESS,
-        ],
-    ).first()
-    if active:
+    try:
+        enrollment, created = start_enrollment(employee, device, request.user, give_up_stale=False)
+    except EnrollmentRefused as error:
+        return Response({'error': str(error)}, status=status.HTTP_409_CONFLICT)
+    if not created:
         return Response({
             'status': 'exists',
-            'enrollment': EnrollmentRequestSerializer(active).data,
+            'enrollment': EnrollmentRequestSerializer(enrollment).data,
         })
-
-    fingerprint_id = employee.fingerprint_id
-    if not fingerprint_id:
-        fingerprint_id = (Employee.objects.aggregate(m=Max('fingerprint_id'))['m'] or 0) + 1
-        employee.fingerprint_id = fingerprint_id
-        employee.save(update_fields=['fingerprint_id'])
-
-    enrollment = EnrollmentRequest.objects.create(
-        employee=employee,
-        fingerprint_id=fingerprint_id,
-        device=device,
-        status=EnrollmentRequest.Status.DISPATCHED,
-        dispatched_at=timezone.now(),
-    )
+    enrollment.status = EnrollmentRequest.Status.DISPATCHED
+    enrollment.dispatched_at = timezone.now()
+    enrollment.save(update_fields=['status', 'dispatched_at'])
+    fingerprint_id = enrollment.fingerprint_id
 
     DeviceEvent.objects.create(
         device=device,
@@ -875,14 +714,14 @@ def enrollment_start(request):
 @api_view(['GET'])
 @permission_classes([allow(read=HR_TEAM)])
 def enrollment_active(request):
-    enrollments = EnrollmentRequest.objects.filter(
+    enrollments = visible(request, EnrollmentRequest).filter(
         status__in=[
             EnrollmentRequest.Status.PENDING,
             EnrollmentRequest.Status.DISPATCHED,
             EnrollmentRequest.Status.IN_PROGRESS,
         ],
     ).select_related('employee', 'device').order_by('requested_at')
-    recent = EnrollmentRequest.objects.filter(
+    recent = visible(request, EnrollmentRequest).filter(
         status__in=[EnrollmentRequest.Status.COMPLETED, EnrollmentRequest.Status.FAILED],
     ).select_related('employee', 'device').order_by('-completed_at')[:10]
     return Response({
@@ -899,7 +738,7 @@ def enrollment_active(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def schedules(request):
     if request.method == 'GET':
-        qs = EmployeeSchedule.objects.select_related('employee', 'department', 'shift').all()
+        qs = visible(request, EmployeeSchedule).select_related('employee', 'department', 'shift').all()
         q = request.query_params.get('q', '').strip()
         if q:
             qs = qs.filter(
@@ -926,7 +765,7 @@ def shifts(request):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
-    qs = Shift.objects.all().order_by('start_time')
+    qs = visible(request, Shift).order_by('start_time')
     active_only = request.query_params.get('active_only', 'true') != 'false'
     if active_only:
         qs = qs.filter(is_active=True)
@@ -937,12 +776,13 @@ def shifts(request):
 @permission_classes([allow(write=HR_TEAM)])
 def shift_detail(request, pk):
     try:
-        shift = Shift.objects.get(pk=pk)
+        shift = visible(request, Shift).get(pk=pk)
     except Shift.DoesNotExist:
         return Response({'error': 'Shift not found'}, status=status.HTTP_404_NOT_FOUND)
     if request.method == 'DELETE':
         shift.is_active = False
         shift.save(update_fields=['is_active'])
+        record_audit(request, UPDATE, shift, changes={'is_active': {'before': True, 'after': False}})
         return Response(status=status.HTTP_204_NO_CONTENT)
     serializer = ShiftSerializer(shift, data=request.data, partial=True, context={'request': request})
     serializer.is_valid(raise_exception=True)
@@ -954,9 +794,9 @@ def shift_detail(request, pk):
 # Schedule patterns (HR-managed weekly work patterns)
 # ---------------------------------------------------------------------------
 
-def _schedule_with_counts(pk):
+def _schedule_with_counts(request, pk):
     return (
-        Schedule.objects
+        visible(request, Schedule)
         .annotate(employee_count=Count('employees'))
         .get(pk=pk)
     )
@@ -966,13 +806,13 @@ def _schedule_with_counts(pk):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def work_schedules(request):
     if request.method == 'POST':
-        serializer = ScheduleSerializer(data=request.data)
+        serializer = ScheduleSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         schedule = serializer.save()
         schedule.employee_count = 0
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
-    qs = Schedule.objects.annotate(employee_count=Count('employees')).order_by('name')
+    qs = visible(request, Schedule).annotate(employee_count=Count('employees')).order_by('name')
     query = request.query_params.get('q')
     if query:
         qs = qs.filter(name__icontains=query)
@@ -989,7 +829,7 @@ def work_schedules(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def work_schedule_detail(request, pk):
     try:
-        schedule = _schedule_with_counts(pk)
+        schedule = _schedule_with_counts(request, pk)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1000,9 +840,10 @@ def work_schedule_detail(request, pk):
         # Soft-delete: keeps historical references intact, mirrors Shifts.
         schedule.is_active = False
         schedule.save(update_fields=['is_active', 'updated_at'])
+        record_audit(request, UPDATE, schedule, changes={'is_active': {'before': True, 'after': False}})
         return Response(status=status.HTTP_204_NO_CONTENT)
 
-    serializer = ScheduleSerializer(schedule, data=request.data, partial=True)
+    serializer = ScheduleSerializer(schedule, data=request.data, partial=True, context={'request': request})
     serializer.is_valid(raise_exception=True)
     serializer.save()
     schedule.refresh_from_db()
@@ -1032,11 +873,11 @@ def pattern_id_or_none(pattern):
 def work_schedule_employees(request, pk):
     """Roster for the assignment picker (active employees + current pattern)."""
     try:
-        Schedule.objects.get(pk=pk)
+        visible(request, Schedule).get(pk=pk)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    qs = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE).select_related(
+    qs = visible(request, Employee).filter(employment_status=Employee.EmploymentStatus.ACTIVE).select_related(
         'department', 'schedule'
     )
     query = request.query_params.get('q')
@@ -1058,7 +899,7 @@ def work_schedule_employees(request, pk):
 def work_schedule_assign(request, pk):
     """Assign one HR work pattern to a set of employees."""
     try:
-        schedule = Schedule.objects.get(pk=pk, is_active=True)
+        schedule = visible(request, Schedule).get(pk=pk, is_active=True)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1066,7 +907,13 @@ def work_schedule_assign(request, pk):
     if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
         return Response({'error': 'employee_ids must be a list of employee ids.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    updated = Employee.objects.filter(pk__in=employee_ids).update(schedule=schedule)
+    people = visible(request, Employee).filter(pk__in=employee_ids)
+    if schedule.company_id:
+        people = people.filter(Q(company=schedule.company_id) | Q(company=None))
+    with transaction.atomic():
+        assigned = list(people.values_list('pk', flat=True))
+        updated = Employee.objects.filter(pk__in=assigned).update(schedule=schedule)
+        record_audit(request, UPDATE, schedule, changes={'employees': {'assigned': assigned}})
     return Response({'schedule_id': schedule.pk, 'assigned': updated})
 
 
@@ -1075,7 +922,7 @@ def work_schedule_assign(request, pk):
 def work_schedule_unassign(request, pk):
     """Remove the given employees from this pattern (schedule=NULL)."""
     try:
-        schedule = Schedule.objects.get(pk=pk)
+        schedule = visible(request, Schedule).get(pk=pk)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1083,7 +930,11 @@ def work_schedule_unassign(request, pk):
     if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
         return Response({'error': 'employee_ids must be a list of employee ids.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    updated = Employee.objects.filter(pk__in=employee_ids, schedule=schedule).update(schedule=None)
+    with transaction.atomic():
+        people = visible(request, Employee).filter(pk__in=employee_ids, schedule=schedule)
+        unassigned = list(people.values_list('pk', flat=True))
+        updated = Employee.objects.filter(pk__in=unassigned).update(schedule=None)
+        record_audit(request, UPDATE, schedule, changes={'employees': {'unassigned': unassigned}})
     return Response({'schedule_id': schedule.pk, 'unassigned': updated})
 
 
@@ -1095,7 +946,7 @@ def work_schedule_unassign(request, pk):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_summary(request):
     today = timezone.localdate()
-    month_payrolls = Payroll.objects.filter(period__year=today.year, period__month=today.month)
+    month_payrolls = visible(request, Payroll).filter(period__year=today.year, period__month=today.month)
     aggregates = month_payrolls.aggregate(
         cost=Sum('net_salary'),
         ot=Sum('total_overtime'),
@@ -1110,7 +961,7 @@ def payroll_summary(request):
         'overtime_total': aggregates['ot'] or 0,
         'bonus_total': aggregates['bonuses'] or 0,
         'run_count': month_payrolls.count(),
-        'periods_ready': PayrollPeriod.objects.exclude(status=PayrollPeriod.Status.OPEN).count(),
+        'periods_ready': visible(request, PayrollPeriod).exclude(status=PayrollPeriod.Status.OPEN).count(),
     })
 
 
@@ -1125,10 +976,16 @@ def payroll_periods(request):
         start_date = request.data.get('start_date') or date(year, month, 1)
         end_date = request.data.get('end_date') or date(year, month, last_day)
         name = request.data.get('name') or date(year, month, 1).strftime('%B %Y Payroll')
-        company_id = request.data.get('company') or (
-            Company.objects.first().id if Company.objects.exists() else None
-        )
-        if PayrollPeriod.objects.filter(year=year, month=month).exists():
+        if request.data.get('company'):
+            company = visible(request, Company).filter(pk=request.data['company']).first()
+            if company is None:
+                return Response({'error': 'Organization not found'}, status=status.HTTP_404_NOT_FOUND)
+        else:
+            company = home_organization(request.user)
+            if company is None and has_several_organizations():
+                return Response({'error': CHOOSE_ORGANIZATION}, status=status.HTTP_400_BAD_REQUEST)
+        same_month = visible(request, PayrollPeriod).filter(year=year, month=month)
+        if same_month.filter(Q(company=company) | Q(company=None)).exists():
             return Response(
                 {'error': f'A payroll period for {year}-{month:02d} already exists.'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1139,16 +996,17 @@ def payroll_periods(request):
             month=month,
             start_date=start_date,
             end_date=end_date,
-            company_id=company_id,
+            company=company,
             tax_rule_set_id=request.data.get('tax_rule_set'),
             overtime_rule_set_id=request.data.get('overtime_rule_set'),
             payment_date=request.data.get('payment_date') or None,
             notes=request.data.get('notes', ''),
             created_by=request.user,
         )
+        record_audit(request, CREATE, period)
         return Response(PayrollPeriodSerializer(period).data, status=status.HTTP_201_CREATED)
 
-    qs = PayrollPeriod.objects.select_related('company').order_by('-year', '-month')
+    qs = visible(request, PayrollPeriod).select_related('company').order_by('-year', '-month')
     return paginate(request, qs, PayrollPeriodSerializer)
 
 
@@ -1212,12 +1070,12 @@ def _payroll_payload(period, payrolls=None):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_period_detail(request, pk):
     try:
-        period = PayrollPeriod.objects.select_related('company').get(pk=pk)
+        period = visible(request, PayrollPeriod).select_related('company').get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     data = PayrollPeriodSerializer(period).data
     data['totals'] = _period_totals(period)
-    data['payslip_count'] = Payslip.objects.filter(payroll__period=period).count()
+    data['payslip_count'] = visible(request, Payslip).filter(payroll__period=period).count()
     data['payroll'] = _payroll_payload(period)
     return Response(data)
 
@@ -1225,7 +1083,7 @@ def payroll_period_detail(request, pk):
 @api_view(['GET'])
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_runs(request):
-    qs = Payroll.objects.select_related('employee', 'period').all()
+    qs = visible(request, Payroll).select_related('employee', 'period').all()
     period_id = request.query_params.get('period')
     if period_id:
         qs = qs.filter(period_id=period_id)
@@ -1246,10 +1104,10 @@ def payroll_runs(request):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_employee(request, employee_id):
     try:
-        employee = Employee.objects.select_related('department').get(pk=employee_id)
+        employee = visible(request, Employee).select_related('department').get(pk=employee_id)
     except Employee.DoesNotExist:
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
-    payrolls = Payroll.objects.filter(employee=employee).select_related('period').order_by('-period__year', '-period__month')
+    payrolls = visible(request, Payroll).filter(employee=employee).select_related('period').order_by('-period__year', '-period__month')
     return Response({
         'employee': EmployeeListSerializer(employee).data,
         'payslips': PayrollSummarySerializer(payrolls, many=True).data,
@@ -1260,7 +1118,7 @@ def payroll_employee(request, employee_id):
 @permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_calculate(request, pk):
     try:
-        period = PayrollPeriod.objects.get(pk=pk)
+        period = visible(request, PayrollPeriod).get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     if period.status in {PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID, PayrollPeriod.Status.APPROVED}:
@@ -1285,7 +1143,7 @@ def payroll_period_calculate(request, pk):
 def payroll_period_preview(request, pk):
     """In-memory payroll preview for a period — never writes to the database."""
     try:
-        period = PayrollPeriod.objects.select_related('company').get(pk=pk)
+        period = visible(request, PayrollPeriod).select_related('company').get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     rows = PayrollEngine().preview_period(period)
@@ -1309,7 +1167,7 @@ def payroll_period_preview(request, pk):
 @permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_approve(request, pk):
     try:
-        period = PayrollPeriod.objects.get(pk=pk)
+        period = visible(request, PayrollPeriod).get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     if period.status in {PayrollPeriod.Status.APPROVED, PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID}:
@@ -1330,7 +1188,7 @@ def payroll_period_approve(request, pk):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_export_json(request):
     period_id = request.query_params.get('period')
-    period = PayrollPeriod.objects.filter(pk=period_id).first() if period_id else PayrollPeriod.objects.order_by('-year', '-month').first()
+    period = visible(request, PayrollPeriod).filter(pk=period_id).first() if period_id else visible(request, PayrollPeriod).order_by('-year', '-month').first()
     if not period:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     return Response(_payroll_payload(period))
@@ -1340,7 +1198,7 @@ def payroll_export_json(request):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_export_csv(request):
     period_id = request.query_params.get('period')
-    period = PayrollPeriod.objects.filter(pk=period_id).first() if period_id else PayrollPeriod.objects.order_by('-year', '-month').first()
+    period = visible(request, PayrollPeriod).filter(pk=period_id).first() if period_id else visible(request, PayrollPeriod).order_by('-year', '-month').first()
     if not period:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     response = HttpResponse(content_type='text/csv')
@@ -1378,7 +1236,7 @@ def payroll_export_csv(request):
 def reports_overview(request):
     today = timezone.localdate()
     month_start = today.replace(day=1)
-    records = AttendanceRecord.objects.filter(date__gte=month_start)
+    records = visible(request, AttendanceRecord).filter(date__gte=month_start)
 
     department_attendance = list(
         records.values('employee__department__name').annotate(
@@ -1431,7 +1289,7 @@ def salaries(request):
             },
             status=status.HTTP_201_CREATED,
         )
-    qs = SalaryProfile.objects.select_related(
+    qs = visible(request, SalaryProfile).select_related(
         'employee', 'employee__department', 'tax_rule_set', 'overtime_rule_set',
     ).all()
     q = request.query_params.get('q', '').strip()
@@ -1454,7 +1312,7 @@ def salaries(request):
 @permission_classes([allow(read=PAYROLL_TEAM, write=PAYROLL_TEAM)])
 def salary_detail(request, pk):
     try:
-        profile = SalaryProfile.objects.select_related(
+        profile = visible(request, SalaryProfile).select_related(
             'employee', 'employee__department',
         ).get(pk=pk)
     except SalaryProfile.DoesNotExist:
@@ -1473,6 +1331,7 @@ def salary_detail(request, pk):
         data = SalaryProfileWriteSerializer(profile).data
         data['computed'] = SalaryProfileListSerializer(profile).data['computed']
         return Response(data)
+    record_audit(request, DELETE, profile)
     profile.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -1485,12 +1344,12 @@ def salary_detail(request, pk):
 @permission_classes([allow(read=SIGNED_IN, write=HR_TEAM)])
 def holidays(request):
     if request.method == 'POST':
-        serializer = HolidaySerializer(data=request.data)
+        serializer = HolidaySerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
     year = request.query_params.get('year')
-    qs = Holiday.objects.all()
+    qs = visible(request, Holiday)
     if year:
         qs = qs.filter(date__year=year)
     else:
@@ -1505,13 +1364,14 @@ def holidays(request):
 @permission_classes([allow(write=HR_TEAM)])
 def holiday_detail(request, pk):
     try:
-        holiday = Holiday.objects.get(pk=pk)
+        holiday = visible(request, Holiday).get(pk=pk)
     except Holiday.DoesNotExist:
         return Response({'error': 'Holiday not found'}, status=status.HTTP_404_NOT_FOUND)
     if request.method == 'DELETE':
+        record_audit(request, DELETE, holiday)
         holiday.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
-    serializer = HolidaySerializer(holiday, data=request.data, partial=True)
+    serializer = HolidaySerializer(holiday, data=request.data, partial=True, context={'request': request})
     serializer.is_valid(raise_exception=True)
     serializer.save()
     return Response(serializer.data)
@@ -1527,11 +1387,11 @@ def leave_requests(request):
     if request.method == 'POST':
         payload = dict(request.data)
         payload.pop('status', None)
-        serializer = LeaveRequestSerializer(data=payload)
+        serializer = LeaveRequestSerializer(data=payload, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
-    qs = LeaveRequest.objects.select_related('employee', 'approved_by').all()
+    qs = visible(request, LeaveRequest).select_related('employee', 'approved_by').all()
     req_status = request.query_params.get('status')
     if req_status:
         qs = qs.filter(status=req_status)
@@ -1548,11 +1408,12 @@ def leave_requests(request):
 @permission_classes([allow(write=HR_TEAM)])
 def leave_request_action(request, pk, action):
     try:
-        leave = LeaveRequest.objects.get(pk=pk)
+        leave = visible(request, LeaveRequest).get(pk=pk)
     except LeaveRequest.DoesNotExist:
         return Response({'error': 'Leave request not found'}, status=status.HTTP_404_NOT_FOUND)
     if leave.status != LeaveRequest.Status.PENDING:
         return Response({'error': f'Leave already {leave.status.lower()}.'}, status=status.HTTP_400_BAD_REQUEST)
+    before = snapshot(leave)
     if action == 'approve':
         leave.status = LeaveRequest.Status.APPROVED
         leave.approved_by = request.user
@@ -1568,6 +1429,7 @@ def leave_request_action(request, pk, action):
     leave.save(update_fields=[
         'status', 'approved_by', 'approved_at', 'rejection_reason', 'updated_at',
     ])
+    record_audit(request, APPROVE if action == 'approve' else REJECT, leave, before=before, reason=leave.rejection_reason)
     return Response(LeaveRequestSerializer(leave).data)
 
 
@@ -1582,11 +1444,11 @@ def overtime_requests(request):
         payload = dict(request.data)
         payload.pop('status', None)
         payload.pop('approved_minutes', None)
-        serializer = OvertimeRequestSerializer(data=payload)
+        serializer = OvertimeRequestSerializer(data=payload, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data, status=status.HTTP_201_CREATED)
-    qs = OvertimeRequest.objects.select_related('employee', 'approved_by').all()
+    qs = visible(request, OvertimeRequest).select_related('employee', 'approved_by').all()
     req_status = request.query_params.get('status')
     if req_status:
         qs = qs.filter(status=req_status)
@@ -1600,11 +1462,12 @@ def overtime_requests(request):
 @permission_classes([allow(write=HR_TEAM)])
 def overtime_request_action(request, pk, action):
     try:
-        overtime = OvertimeRequest.objects.get(pk=pk)
+        overtime = visible(request, OvertimeRequest).get(pk=pk)
     except OvertimeRequest.DoesNotExist:
         return Response({'error': 'Overtime request not found'}, status=status.HTTP_404_NOT_FOUND)
     if overtime.status != OvertimeRequest.Status.PENDING:
         return Response({'error': f'Request already {overtime.status.lower()}.'}, status=status.HTTP_400_BAD_REQUEST)
+    before = snapshot(overtime)
     if action == 'approve':
         approved_minutes = int(request.data.get('approved_minutes') or overtime.requested_minutes)
         overtime.approved_minutes = max(0, min(approved_minutes, overtime.requested_minutes))
@@ -1617,6 +1480,7 @@ def overtime_request_action(request, pk, action):
     else:
         return Response({'error': 'Unknown action.'}, status=status.HTTP_400_BAD_REQUEST)
     overtime.save(update_fields=['status', 'approved_minutes', 'approved_by', 'updated_at'])
+    record_audit(request, APPROVE if action == 'approve' else REJECT, overtime, before=before)
     return Response(OvertimeRequestSerializer(overtime).data)
 
 
@@ -1629,13 +1493,13 @@ def overtime_request_action(request, pk, action):
 def notifications(request):
     unread_only = request.query_params.get('unread') == 'true'
     limit = min(int(request.query_params.get('limit', 50)), 200)
-    qs = Notification.objects.all()
+    qs = visible(request, Notification)
     if unread_only:
         qs = qs.filter(is_read=False)
     items = qs.order_by('-created_at')[:limit]
     return Response({
         'results': NotificationSerializer(items, many=True).data,
-        'unread_count': Notification.objects.filter(is_read=False).count(),
+        'unread_count': visible(request, Notification).filter(is_read=False).count(),
     })
 
 
@@ -1644,9 +1508,9 @@ def notifications(request):
 def notification_read(request):
     notification_id = request.data.get('id')
     if notification_id:
-        updated = Notification.objects.filter(pk=notification_id, is_read=False).update(is_read=True)
+        updated = visible(request, Notification).filter(pk=notification_id, is_read=False).update(is_read=True)
         return Response({'marked': updated})
-    updated = Notification.objects.filter(is_read=False).update(is_read=True)
+    updated = visible(request, Notification).filter(is_read=False).update(is_read=True)
     return Response({'marked': updated})
 
 
@@ -1654,7 +1518,7 @@ def notification_read(request):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def settings_info(request):
     today = timezone.localdate()
-    company = Company.objects.first()
+    company = home_organization(request.user) or visible(request, Company).order_by('pk').first()
     return Response({
         'company': {
             'name': company.name if company else '',
@@ -1662,16 +1526,16 @@ def settings_info(request):
             'default_currency': company.default_currency if company else 'ETB',
         },
         'counts': {
-            'employees': Employee.objects.count(),
-            'departments': Department.objects.count(),
-            'devices': BiometricDevice.objects.count(),
-            'salary_profiles': SalaryProfile.objects.count(),
-            'payroll_periods': PayrollPeriod.objects.count(),
+            'employees': visible(request, Employee).count(),
+            'departments': visible(request, Department).count(),
+            'devices': visible(request, BiometricDevice).count(),
+            'salary_profiles': visible(request, SalaryProfile).count(),
+            'payroll_periods': visible(request, PayrollPeriod).count(),
         },
-        'holidays_this_year': Holiday.objects.filter(date__year=today.year).count(),
+        'holidays_this_year': visible(request, Holiday).filter(date__year=today.year).count(),
         'pending_approvals': {
-            'leave': LeaveRequest.objects.filter(status=LeaveRequest.Status.PENDING).count(),
-            'overtime': OvertimeRequest.objects.filter(status=OvertimeRequest.Status.PENDING).count(),
+            'leave': visible(request, LeaveRequest).filter(status=LeaveRequest.Status.PENDING).count(),
+            'overtime': visible(request, OvertimeRequest).filter(status=OvertimeRequest.Status.PENDING).count(),
         },
         'server_time': timezone.now().isoformat(),
     })
@@ -1726,7 +1590,7 @@ def _period_totals(period):
 def payroll_period_close(request, pk):
     """Advance an APPROVED period to LOCKED; payslips are generated by the service."""
     try:
-        period = PayrollPeriod.objects.get(pk=pk)
+        period = visible(request, PayrollPeriod).get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     if period.status in {PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID}:
@@ -1745,7 +1609,7 @@ def payroll_period_close(request, pk):
     return Response({
         'status': 'locked',
         'period': PayrollPeriodSerializer(period).data,
-        'payslip_count': Payslip.objects.filter(payroll__period=period).count(),
+        'payslip_count': visible(request, Payslip).filter(payroll__period=period).count(),
     })
 
 
@@ -1754,7 +1618,7 @@ def payroll_period_close(request, pk):
 def payroll_period_pay(request, pk):
     """Advance a LOCKED period to PAID."""
     try:
-        period = PayrollPeriod.objects.get(pk=pk)
+        period = visible(request, PayrollPeriod).get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     if period.status != PayrollPeriod.Status.LOCKED:
@@ -1775,10 +1639,10 @@ def payroll_period_pay(request, pk):
 @permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_period_payslips(request, pk):
     try:
-        period = PayrollPeriod.objects.get(pk=pk)
+        period = visible(request, PayrollPeriod).get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
-    payslips = Payslip.objects.filter(payroll__period=period).select_related('payroll').order_by('employee_name')
+    payslips = visible(request, Payslip).filter(payroll__period=period).select_related('payroll').order_by('employee_name')
     return Response({
         'results': PayslipListSerializer(payslips, many=True).data,
         'count': payslips.count(),
@@ -1813,10 +1677,10 @@ def _parse_decimal(value, field):
         raise ValidationError({field: f'Invalid number: {value}'})
 
 
-def _get_or_create_shift(start_time, end_time):
+def _get_or_create_shift(organization_id, start_time, end_time):
     """Reuse an existing identical shift before creating a new one."""
     shift = (
-        Shift.objects.filter(is_active=True, start_time=start_time, end_time=end_time)
+        Shift.objects.filter(company=organization_id, is_active=True, start_time=start_time, end_time=end_time)
         .order_by('pk')
         .first()
     )
@@ -1824,17 +1688,17 @@ def _get_or_create_shift(start_time, end_time):
         return shift
     base_name = f'Daily {start_time.strftime("%H:%M")}-{end_time.strftime("%H:%M")}'
     name, counter = base_name, 2
-    while Shift.objects.filter(name=name).exists():
+    while Shift.objects.filter(company=organization_id, name=name).exists():
         name = f'{base_name} ({counter})'
         counter += 1
-    return Shift.objects.create(name=name, start_time=start_time, end_time=end_time)
+    return Shift.objects.create(company_id=organization_id, name=name, start_time=start_time, end_time=end_time)
 
 
-def _work_pay_payload(employee):
+def _work_pay_payload(request, employee):
     today = timezone.localdate()
     engine = AttendanceEngine()
     profile = (
-        SalaryProfile.objects.select_related(
+        visible(request, SalaryProfile).select_related(
             'employee', 'employee__department', 'tax_rule_set', 'overtime_rule_set',
         )
         .filter(employee=employee)
@@ -1901,12 +1765,12 @@ def employee_work_pay(request, pk):
     math, never trusted from the client.
     """
     try:
-        employee = Employee.objects.select_related('department').get(pk=pk)
+        employee = visible(request, Employee).select_related('department').get(pk=pk)
     except Employee.DoesNotExist:
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'GET':
-        return Response(_work_pay_payload(employee))
+        return Response(_work_pay_payload(request, employee))
 
     return _apply_work_pay(request, employee)
 
@@ -1967,7 +1831,7 @@ def salary_compute(request):
 def employee_payroll_preview(request, employee_id):
     """Read-only payroll preview for one employee over a payroll period."""
     try:
-        employee = Employee.objects.select_related('department', 'salary_profile').get(pk=employee_id)
+        employee = visible(request, Employee).select_related('department', 'salary_profile').get(pk=employee_id)
     except Employee.DoesNotExist:
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1975,14 +1839,14 @@ def employee_payroll_preview(request, employee_id):
     period_pk = request.query_params.get('period')
     if period_pk:
         try:
-            period = PayrollPeriod.objects.select_related('company', 'tax_rule_set', 'overtime_rule_set').get(pk=period_pk)
+            period = visible(request, PayrollPeriod).select_related('company', 'tax_rule_set', 'overtime_rule_set').get(pk=period_pk)
         except PayrollPeriod.DoesNotExist:
             return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
     else:
         today = timezone.localdate()
         period = (
-            PayrollPeriod.objects.filter(start_date__lte=today, end_date__gte=today).first()
-            or PayrollPeriod.objects.order_by('-year', '-month').first()
+            visible(request, PayrollPeriod).filter(start_date__lte=today, end_date__gte=today).first()
+            or visible(request, PayrollPeriod).order_by('-year', '-month').first()
         )
 
     if period is None:
@@ -2063,7 +1927,7 @@ def simulate_scan(request):
     """
     data = request.data or {}
     try:
-        employee = Employee.objects.get(pk=data.get('employee_id'))
+        employee = visible(request, Employee).get(pk=data.get('employee_id'))
     except (Employee.DoesNotExist, ValueError, TypeError):
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -2080,36 +1944,20 @@ def simulate_scan(request):
         return Response({'error': 'scan_type must be IN or OUT.'}, status=status.HTTP_400_BAD_REQUEST)
 
     timestamp = timezone.make_aware(datetime.combine(day, scan_time))
-    log = AttendanceLog.objects.create(
-        employee=employee,
-        scan_type=raw_type,
-        event_type=(
-            AttendanceLog.EventType.CHECK_OUT if raw_type == 'OUT' else AttendanceLog.EventType.CHECK_IN
-        ),
-        biometric_method=AttendanceLog.BiometricMethod.FINGERPRINT,
-        verification_status=AttendanceLog.VerificationStatus.BYPASSED,
-        source=AttendanceLog.ScanSource.MANUAL,
-        fingerprint_id=employee.fingerprint_id or 0,
-    )
-    AttendanceLog.objects.filter(pk=log.pk).update(timestamp=timestamp)
-    log.timestamp = timestamp
-
-    engine = AttendanceEngine()
-    record = engine.calculate_employee_day(employee, day)
-
+    # The type of the scan is given, not decided, so this does not go through
+    # ingest_scan(). It is counted by the same code all the same.
     event = BiometricScanEvent.objects.create(
         employee=employee,
-        device=None,
         fingerprint_id=employee.fingerprint_id or 0,
         timestamp=timestamp,
-        event_type=(
-            BiometricScanEvent.EventType.CHECK_OUT if raw_type == 'OUT'
-            else BiometricScanEvent.EventType.CHECK_IN
-        ),
-        processed=True,
-        attendance_log=log,
         payload={'simulated': True, 'source': 'work_pay_tester'},
     )
+    log = accept(
+        event, employee, raw_type,
+        verification_status=AttendanceLog.VerificationStatus.BYPASSED,
+        source=AttendanceLog.ScanSource.MANUAL,
+    ).log
+    engine = AttendanceEngine()
 
     schedule = engine.get_schedule(employee, day)
     expected_minutes = 0
@@ -2117,8 +1965,8 @@ def simulate_scan(request):
         start_dt, end_dt = engine.shift_window(day, schedule)
         expected_minutes = max(0, int((end_dt - start_dt).total_seconds() // 60))
 
-    fresh_log = AttendanceLog.objects.filter(pk=log.pk).first()
-    fresh_record = AttendanceRecord.objects.filter(employee=employee, date=day).first()
+    fresh_log = visible(request, AttendanceLog).filter(pk=log.pk).first()
+    fresh_record = visible(request, AttendanceRecord).filter(employee=employee, date=day).first()
     return Response({
         'success': True,
         'scan_type': raw_type,
@@ -2142,8 +1990,8 @@ def simulate_scan(request):
                 (Decimal(fresh_record.worked_minutes) / Decimal('60')).quantize(Decimal('0.01'))
             ) if fresh_record else '0.00',
             'expected_minutes': expected_minutes,
-            'check_in': fresh_record.first_check_in.strftime('%H:%M:%S') if fresh_record and fresh_record.first_check_in else None,
-            'check_out': fresh_record.last_check_out.strftime('%H:%M:%S') if fresh_record and fresh_record.last_check_out else None,
+            'check_in': timezone.localtime(fresh_record.first_check_in).strftime('%H:%M:%S') if fresh_record and fresh_record.first_check_in else None,
+            'check_out': timezone.localtime(fresh_record.last_check_out).strftime('%H:%M:%S') if fresh_record and fresh_record.last_check_out else None,
         },
     }, status=status.HTTP_201_CREATED)
 
@@ -2156,7 +2004,7 @@ def simulation_reset(request):
     day out again from the real scans that are left, or as an absence."""
     data = request.data or {}
     try:
-        employee = Employee.objects.get(pk=data.get('employee_id'))
+        employee = visible(request, Employee).get(pk=data.get('employee_id'))
     except (Employee.DoesNotExist, ValueError, TypeError):
         return Response({'error': 'Employee not found'}, status=status.HTTP_404_NOT_FOUND)
     try:
@@ -2166,11 +2014,11 @@ def simulation_reset(request):
 
     # A simulated scan is known by both marks that simulate_scan() leaves. The
     # tag alone is not enough: other code stores what a client sent as payload.
-    simulated = BiometricScanEvent.objects.filter(
+    simulated = visible(request, BiometricScanEvent).filter(
         employee=employee, timestamp__date=day, payload__simulated=True,
         attendance_log__verification_status=AttendanceLog.VerificationStatus.BYPASSED,
     )
-    logs = AttendanceLog.objects.filter(pk__in=list(simulated.values_list('attendance_log', flat=True)))
+    logs = visible(request, AttendanceLog).filter(pk__in=list(simulated.values_list('attendance_log', flat=True)))
     deleted_events = simulated.delete()[0]
     deleted_logs = logs.delete()[0]
 
@@ -2198,7 +2046,7 @@ def _apply_work_pay(request, employee):
         return Response({'error': 'Invalid employment type.'}, status=status.HTTP_400_BAD_REQUEST)
 
     payment_type = data.get('payment_type') or (
-        SalaryProfile.objects.filter(employee=employee)
+        visible(request, SalaryProfile).filter(employee=employee)
         .values_list('payment_type', flat=True).first()
         or 'MONTHLY'
     )
@@ -2246,7 +2094,7 @@ def _apply_work_pay(request, employee):
         days_per_week = sum(1 for day in WEEKDAY_KEYS if bool(working_days.get(day)))
 
     with transaction.atomic():
-        existing_profile = SalaryProfile.objects.select_for_update().filter(employee=employee).first()
+        existing_profile = visible(request, SalaryProfile).select_for_update().filter(employee=employee).first()
 
         profile_data = {
             'employee': employee.pk,
@@ -2319,11 +2167,13 @@ def _apply_work_pay(request, employee):
         serializer.save()
 
         if employment_type and employment_type != employee.employment_type:
+            old_type = employee.employment_type
             employee.employment_type = employment_type
             employee.save(update_fields=['employment_type', 'updated_at'])
+            record_audit(request, UPDATE, employee, changes={'employment_type': {'before': old_type, 'after': employment_type}})
 
         if start_time and end_time:
-            shift = _get_or_create_shift(start_time, end_time)
+            shift = _get_or_create_shift(employee.company_id, start_time, end_time)
             today = timezone.localdate()
             current = AttendanceEngine().get_schedule(employee, today)
             flags = {
@@ -2355,11 +2205,12 @@ def _apply_work_pay(request, employee):
                     current.effective_end = previous_end
                     current.save(update_fields=['effective_end'])
                 if not handled_in_place:
-                    EmployeeSchedule.objects.create(
+                    current = EmployeeSchedule.objects.create(
                         employee=employee,
                         shift=shift,
                         effective_start=today,
                         **flags,
                     )
+                record_audit(request, UPDATE, current)
 
-    return Response(_work_pay_payload(employee))
+    return Response(_work_pay_payload(request, employee))

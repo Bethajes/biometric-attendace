@@ -41,6 +41,15 @@ class PayrollEngine:
     def __init__(self):
         self.tax_engine = TaxEngine()
 
+    @staticmethod
+    def _people_of(period):
+        """Everybody at work in the organization of this period."""
+        people = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        if period.company_id:
+            # People without an organization were paid in every period until now.
+            people = people.filter(DQ(company=period.company_id) | DQ(company=None))
+        return people
+
     def calculate_period(self, period, employees=None, actor=None, request=None, replace_existing=True):
         if period.status in {PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID}:
             raise PayrollEngineError('Cannot recalculate a locked or paid payroll period.')
@@ -48,7 +57,7 @@ class PayrollEngine:
         period.status = PayrollPeriod.Status.PROCESSING
         period.save(update_fields=['status', 'updated_at'])
 
-        qs = employees or Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        qs = employees or self._people_of(period)
         if hasattr(qs, 'select_related'):
             qs = qs.select_related('department', 'salary_profile')
 
@@ -607,7 +616,7 @@ class PayrollEngine:
 
     def preview_period(self, period, employees=None):
         """Compute in-memory payroll previews for a period without persisting."""
-        qs = employees or Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        qs = employees or self._people_of(period)
         if hasattr(qs, 'select_related'):
             qs = qs.select_related('department', 'salary_profile')
         leave_lookup = self._leave_impact_lookup()

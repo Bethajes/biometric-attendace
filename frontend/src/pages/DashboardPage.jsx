@@ -13,7 +13,7 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [feed, setFeed] = useState([]);
   const { user } = useAuth();
-  const { isConnected, subscribe } = useWebSerial();
+  const { isConnected, linkedDeviceId, subscribe } = useWebSerial();
   const toast = useToast();
 
   useEffect(() => {
@@ -38,7 +38,7 @@ export default function DashboardPage() {
     (event) => {
       submitScan({
         fingerprintId: event.fingerprintId,
-        deviceId: undefined,
+        deviceId: linkedDeviceId,
         eventId: `ui-${Date.now()}-${event.fingerprintId}`,
       })
         .then((result) => {
@@ -77,7 +77,7 @@ export default function DashboardPage() {
           toast.error(message);
         });
     },
-    [toast],
+    [toast, linkedDeviceId],
   );
 
   useEffect(() => {

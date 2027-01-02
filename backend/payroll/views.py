@@ -17,6 +17,7 @@ from django.views.generic.list import ListView
 from api.permissions import PAYROLL_TEAM, RoleRequiredMixin
 from attendance.models import Employee
 from attendance.views import EnterpriseContextMixin, EnterpriseListMixin
+from organizations.access import visible
 from organizations.models import Department
 
 from .forms import (
@@ -75,12 +76,12 @@ class PayrollDashboardView(PayrollPermissionMixin, PayrollNavMixin, TemplateView
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         today = timezone.localdate()
-        profiles_ready = SalaryProfile.objects.filter(is_active=True).count()
-        active_employees = Employee.objects.filter(employment_status='ACTIVE').count()
-        pending = Payroll.objects.filter(
+        profiles_ready = visible(self.request, SalaryProfile).filter(is_active=True).count()
+        active_employees = visible(self.request, Employee).filter(employment_status='ACTIVE').count()
+        pending = visible(self.request, Payroll).filter(
             status__in=[Payroll.Status.DRAFT, Payroll.Status.HR_REVIEW, Payroll.Status.FINANCE_REVIEW]
         )
-        month_payrolls = Payroll.objects.filter(period__year=today.year, period__month=today.month)
+        month_payrolls = visible(self.request, Payroll).filter(period__year=today.year, period__month=today.month)
         aggregates = month_payrolls.aggregate(
             cost=Sum('net_salary'),
             ot=Sum('total_overtime'),
@@ -97,15 +98,15 @@ class PayrollDashboardView(PayrollPermissionMixin, PayrollNavMixin, TemplateView
             'profiles_ready': profiles_ready,
             'employees_missing_profile': max(0, active_employees - profiles_ready),
             'pending_count': pending.count(),
-            'pending_approvals': PayrollApproval.objects.select_related(
+            'pending_approvals': visible(self.request, PayrollApproval).select_related(
                 'actor', 'period', 'payroll__employee'
             )[:8],
             'monthly_cost': aggregates['cost'] or Decimal('0'),
             'overtime_cost': aggregates['ot'] or Decimal('0'),
             'bonus_total': aggregates['bonuses'] or Decimal('0'),
             'deduction_total': total_deductions,
-            'periods': PayrollPeriod.objects.all()[:6],
-            'recent_payrolls': Payroll.objects.select_related('employee', 'period')[:10],
+            'periods': visible(self.request, PayrollPeriod)[:6],
+            'recent_payrolls': visible(self.request, Payroll).select_related('employee', 'period')[:10],
             'status_breakdown': list(
                 month_payrolls.values('status').annotate(total=Count('id')).order_by('status')
             ),
@@ -144,7 +145,7 @@ class SalaryProfileListView(PayrollPermissionMixin, PayrollNavMixin, EnterpriseL
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['departments'] = Department.objects.filter(is_active=True)
+        context['departments'] = visible(self.request, Department).filter(is_active=True)
         return context
 
 
@@ -268,7 +269,7 @@ class PayrollProcessView(PayrollPermissionMixin, View):
     def post(self, request, pk):
         period = get_object_or_404(PayrollPeriod, pk=pk)
         form = PayrollProcessForm(request.POST)
-        employees = Employee.objects.filter(employment_status='ACTIVE').select_related('salary_profile')
+        employees = visible(request, Employee).filter(employment_status='ACTIVE').select_related('salary_profile')
         if form.is_valid() and form.cleaned_data.get('department'):
             employees = employees.filter(department=form.cleaned_data['department'])
         replace = True
@@ -325,8 +326,8 @@ class PayrollListView(PayrollPermissionMixin, PayrollNavMixin, EnterpriseListMix
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['periods'] = PayrollPeriod.objects.all()[:24]
-        context['departments'] = Department.objects.filter(is_active=True)
+        context['periods'] = visible(self.request, PayrollPeriod)[:24]
+        context['departments'] = visible(self.request, Department).filter(is_active=True)
         context['status_choices'] = Payroll.Status.choices
         return context
 
@@ -347,7 +348,7 @@ class PayrollDetailView(PayrollPermissionMixin, PayrollNavMixin, DetailView):
     active_nav = 'payroll'
 
     def get_queryset(self):
-        return Payroll.objects.select_related(
+        return visible(self.request, Payroll).select_related(
             'employee', 'period', 'salary_profile', 'employee__department'
         ).prefetch_related('items', 'approvals')
 
@@ -540,11 +541,11 @@ class PayrollReportsView(PayrollPermissionMixin, PayrollNavMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         period_id = self.request.GET.get('period')
-        periods = PayrollPeriod.objects.all()[:24]
+        periods = visible(self.request, PayrollPeriod)[:24]
         context['periods'] = periods
         period = None
         if period_id:
-            period = PayrollPeriod.objects.filter(pk=period_id).first()
+            period = visible(self.request, PayrollPeriod).filter(pk=period_id).first()
         elif periods:
             period = periods[0]
         context['selected_period'] = period

@@ -1,13 +1,16 @@
 import csv
+import functools
 import json
 import logging
 from datetime import date, timedelta
 
 from django.conf import settings
-from django.contrib.auth.models import Group, User
+from django.contrib.auth.models import Group
 from django.core.paginator import Paginator
+from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, Model, Q, Sum
+from django.forms import ModelChoiceField
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse_lazy
@@ -18,6 +21,20 @@ from django.views.generic.list import ListView
 
 from api.permissions import HR_TEAM, PAYROLL_TEAM, RoleRequiredMixin, page_for, resolve_role
 from device_manager.device_api import device_or_role, require_device_auth
+from device_manager.services.enrollment import (
+    EnrollmentRefused,
+    complete_enrollment,
+    fail_enrollment,
+    requests_for,
+    take_next_request,
+)
+from organizations.access import (
+    OrganizationMismatch,
+    limit_accounts,
+    organization_for,
+    organizations_for_scan,
+    visible,
+)
 
 from .exports import html_table, spreadsheet_cell
 from .forms import (
@@ -55,6 +72,9 @@ from .models import (
     SystemSetting,
 )
 from .services.attendance_engine import AttendanceEngine
+from .services.audit import CREATE, UPDATE, record_audit, snapshot
+from .services.ingestion import UNKNOWN, ingest_scan
+from .services.scan_messages import ScanDetailsError, scan_answer, scan_details, scan_refusal
 from .services.time_tracking_engine import TimeTrackingEngine
 
 logger = logging.getLogger(__name__)
@@ -84,6 +104,40 @@ class EnterpriseContextMixin(RoleRequiredMixin):
     hr_only_nav = {'devices', 'cloud_devices', 'remote', 'sites', 'policies', 'roles'}
     page_title = ''
     active_nav = ''
+
+    def get_queryset(self):
+        """Only the rows of the person's organization."""
+        return visible(self.request, super().get_queryset())
+
+    def get_form(self, form_class=None):
+        """A form that offers only rows of the person's organization."""
+        form = super().get_form(form_class)
+        for field in form.fields.values():
+            if isinstance(field, ModelChoiceField):
+                field.queryset = visible(self.request, field.queryset)
+        form.clean = functools.partial(self._clean_form, form, form.clean)
+        return form
+
+    def _clean_form(self, form, clean):
+        cleaned = clean()
+        try:
+            organization_id = organization_for(
+                self.request.user, form.instance, [row for row in form.cleaned_data.values() if isinstance(row, Model)],
+            )
+        except OrganizationMismatch as error:
+            raise ValidationError(str(error)) from None
+        if hasattr(form.instance, 'company_id') and not form.instance.company_id:
+            form.instance.company_id = organization_id
+        return cleaned
+
+    def form_valid(self, form):
+        before = None
+        if form.instance.pk:
+            before = snapshot(type(form.instance)._base_manager.get(pk=form.instance.pk))
+        with transaction.atomic():
+            response = super().form_valid(form)
+            record_audit(self.request, UPDATE if before else CREATE, self.object, before=before)
+        return response
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -198,15 +252,15 @@ class DashboardView(EnterpriseContextMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         today = timezone.localdate()
         start_week = today - timedelta(days=today.weekday())
-        records_today = AttendanceRecord.objects.filter(date=today)
-        if not records_today.exists() and AttendanceLog.objects.filter(timestamp__date=today).exists():
-            AttendanceEngine().calculate_date(today)
-            records_today = AttendanceRecord.objects.filter(date=today)
+        records_today = visible(self.request, AttendanceRecord).filter(date=today)
+        if not records_today.exists() and visible(self.request, AttendanceLog).filter(timestamp__date=today).exists():
+            AttendanceEngine().calculate_date(today, visible(self.request, Employee))
+            records_today = visible(self.request, AttendanceRecord).filter(date=today)
 
         context.update({
             'today': today,
-            'employee_count': Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE).count(),
-            'department_count': Department.objects.filter(is_active=True).count(),
+            'employee_count': visible(self.request, Employee).filter(employment_status=Employee.EmploymentStatus.ACTIVE).count(),
+            'department_count': visible(self.request, Department).filter(is_active=True).count(),
             'present_count': records_today.filter(status__in=[
                 AttendanceRecord.Status.PRESENT,
                 AttendanceRecord.Status.LATE,
@@ -216,13 +270,13 @@ class DashboardView(EnterpriseContextMixin, TemplateView):
             ]).count(),
             'late_count': records_today.filter(status=AttendanceRecord.Status.LATE).count(),
             'absent_count': records_today.filter(status=AttendanceRecord.Status.ABSENT).count(),
-            'weekly_overtime': AttendanceRecord.objects.filter(date__gte=start_week).aggregate(
+            'weekly_overtime': visible(self.request, AttendanceRecord).filter(date__gte=start_week).aggregate(
                 total=Sum('overtime_minutes')
             )['total'] or 0,
-            'recent_logs': AttendanceLog.objects.select_related('employee', 'employee__department').order_by('-timestamp')[:8],
-            'department_stats': Department.objects.annotate(employee_total=Count('employee')).order_by('name')[:8],
+            'recent_logs': visible(self.request, AttendanceLog).select_related('employee', 'employee__department').order_by('-timestamp')[:8],
+            'department_stats': visible(self.request, Department).annotate(employee_total=Count('employee')).order_by('name')[:8],
             'status_breakdown': records_today.values('status').annotate(total=Count('id')).order_by('status'),
-            'notifications': Notification.objects.order_by('-created_at')[:5],
+            'notifications': visible(self.request, Notification).order_by('-created_at')[:5],
         })
         return context
 
@@ -260,7 +314,7 @@ class EmployeeListView(EnterpriseListMixin):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['departments'] = Department.objects.filter(is_active=True)
+        context['departments'] = visible(self.request, Department).filter(is_active=True)
         context['status_choices'] = Employee.EmploymentStatus.choices
         return context
 
@@ -272,7 +326,7 @@ class EmployeeDetailView(EnterpriseContextMixin, DetailView):
     active_nav = 'employees'
 
     def get_queryset(self):
-        return Employee.objects.select_related('department', 'office_location')
+        return visible(self.request, Employee).select_related('department', 'office_location')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -289,7 +343,7 @@ class EmployeeDetailView(EnterpriseContextMixin, DetailView):
         context.update({
             'current_schedule': AttendanceEngine().get_schedule(employee, timezone.localdate()),
             'attendance_records': records,
-            'leave_balances': LeaveBalance.objects.filter(employee=employee),
+            'leave_balances': visible(self.request, LeaveBalance).filter(employee=employee),
             'attendance_percentage': round((attended / total) * 100, 1) if total else 0,
         })
         return context
@@ -319,7 +373,7 @@ class DepartmentListView(EnterpriseListMixin):
     export_fields = [('name', 'Name'), ('code', 'Code'), ('employee_count', 'Employees'), ('is_active', 'Active')]
 
     def get_queryset(self):
-        queryset = Department.objects.annotate(employee_count=Count('employee')).select_related('manager', 'company')
+        queryset = visible(self.request, Department).annotate(employee_count=Count('employee')).select_related('manager', 'company')
         query = self.request.GET.get('q', '').strip()
         if query:
             queryset = queryset.filter(Q(name__icontains=query) | Q(code__icontains=query))
@@ -519,10 +573,10 @@ class ReportsView(EnterpriseContextMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         today = timezone.localdate()
         month_start = today.replace(day=1)
-        records = AttendanceRecord.objects.filter(date__gte=month_start)
+        records = visible(self.request, AttendanceRecord).filter(date__gte=month_start)
         context.update({
             'today': today,
-            'daily': AttendanceRecord.objects.filter(date=today).select_related('employee', 'employee__department')[:20],
+            'daily': visible(self.request, AttendanceRecord).filter(date=today).select_related('employee', 'employee__department')[:20],
             'monthly_status': records.values('status').annotate(total=Count('id')).order_by('status'),
             'department_attendance': records.values('employee__department__name').annotate(
                 total=Count('id'),
@@ -555,7 +609,7 @@ class UserRolesView(EnterpriseContextMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['users'] = User.objects.prefetch_related('groups').order_by('username')
+        context['users'] = limit_accounts(self.request.user).prefetch_related('groups').order_by('username')
         context['groups'] = Group.objects.prefetch_related('permissions').order_by('name')
         return context
 
@@ -591,82 +645,36 @@ def _record_scan(request):
     device = request.device
     try:
         data = json.loads(request.body)
-        fp_id = data.get('fingerprint_id')
-        if fp_id is None:
+        if not isinstance(data, dict) or data.get('fingerprint_id') is None:
             return JsonResponse({'error': 'Missing fingerprint_id'}, status=400)
-
-        try:
-            employee = Employee.objects.select_related('department').get(fingerprint_id=fp_id)
-        except Employee.DoesNotExist:
-            logger.warning('Unregistered fingerprint attempt: %s', fp_id)
-            return JsonResponse({'error': 'Unregistered fingerprint', 'fingerprint_id': fp_id}, status=404)
-
-        engine = AttendanceEngine()
-        allowed, cooldown_msg = engine.is_scan_allowed(employee)
-        if not allowed:
-            return JsonResponse({'error': cooldown_msg, 'status': 'cooldown'}, status=429)
-
-        today = timezone.localdate()
-        last_scan = AttendanceLog.objects.filter(employee=employee, timestamp__date=today).order_by('-timestamp').first()
-        scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-        log_entry = AttendanceLog.objects.create(employee=employee, scan_type=scan_type, device=device)
-        record = engine.calculate_employee_day(employee, today)
-
-        # Broadcast to dashboard live activity WebSocket group
-        try:
-            from channels.layers import get_channel_layer
-            from asgiref.sync import async_to_sync
-            channel_layer = get_channel_layer()
-            if channel_layer:
-                async_to_sync(channel_layer.group_send)(
-                    'dashboard_live_activity',
-                    {
-                        'type': 'dashboard.attendance.event',
-                        'device_id': device.device_id if device else 0,
-                        'device_name': device.name if device else 'Direct API',
-                        'fingerprint_id': fp_id,
-                        'employee_id': employee.id,
-                        'employee_name': employee.full_name,
-                        'organization_id': employee.organization_id or '',
-                        'department': employee.department.name if employee.department else 'Unassigned',
-                        'job_title': employee.job_title or '',
-                        'scan_type': scan_type,
-                        'status': record.status,
-                        'message': f'{scan_type} for {employee.full_name}',
-                        'timestamp': log_entry.timestamp.isoformat(),
-                    },
-                )
-        except Exception:
-            logger.exception('Failed to broadcast dashboard live activity')
-
-        return JsonResponse({
-            'status': 'success',
-            'message': f"{'Goodbye' if scan_type == 'OUT' else 'Welcome'}, {employee.first_name}!",
-            'employee': {
-                'id': employee.id,
-                'name': employee.full_name,
-                'organization_id': employee.organization_id,
-                'department': employee.department.name if employee.department else 'N/A',
-                'job_title': employee.job_title,
-            },
-            'scan_type': scan_type,
-            'attendance_status': record.status,
-            'timestamp': log_entry.timestamp.isoformat(),
-        }, status=201)
-    except json.JSONDecodeError:
+        scan = scan_details(data)
+    except ScanDetailsError as error:
+        return JsonResponse({'error': str(error)}, status=400)
+    except ValueError:
         return JsonResponse({'error': 'Invalid JSON format'}, status=400)
+
+    try:
+        result = ingest_scan(
+            device=device, organizations=organizations_for_scan(request, device), payload=data, **scan,
+        )
     except Exception as exc:
         logger.exception('Attendance API error')
         return JsonResponse({'error': 'Internal server error', 'message': str(exc) if settings.DEBUG else 'Unexpected error'}, status=500)
+    refusal = scan_refusal(result)
+    if refusal:
+        body, code = refusal
+        if result.outcome == UNKNOWN:
+            body['error'] = 'Unregistered fingerprint'
+        return JsonResponse(body, status=code)
+    return JsonResponse(scan_answer(result), status=201)
 
 
 def _enrollments_for(request):
     """HR works with every request. A device sees only its own, and those that
     no device has taken yet."""
-    requests = EnrollmentRequest.objects.select_related('employee')
     if request.device:
-        requests = requests.filter(Q(device__isnull=True) | Q(device=request.device))
-    return requests
+        return requests_for(request.device)
+    return visible(request, EnrollmentRequest).select_related('employee')
 
 
 @csrf_exempt
@@ -676,19 +684,9 @@ def enrollment_next_api(request):
     if request.method != 'GET':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
-    with transaction.atomic():
-        enrollment_request = (
-            _enrollments_for(request)
-            .filter(status=EnrollmentRequest.Status.PENDING)
-            .order_by('requested_at')
-            .first()
-        )
-        if not enrollment_request:
-            return JsonResponse({'status': 'idle'})
-        enrollment_request.status = EnrollmentRequest.Status.DISPATCHED
-        enrollment_request.dispatched_at = timezone.now()
-        enrollment_request.device = request.device
-        enrollment_request.save(update_fields=['status', 'dispatched_at', 'device'])
+    enrollment_request = take_next_request(request.device)
+    if not enrollment_request:
+        return JsonResponse({'status': 'idle'})
 
     return JsonResponse({
         'status': 'ok',
@@ -709,12 +707,10 @@ def enrollment_complete_api(request, request_id):
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
     enrollment_request = get_object_or_404(_enrollments_for(request), pk=request_id)
-    enrollment_request.employee.fingerprint_id = enrollment_request.fingerprint_id
-    enrollment_request.employee.save(update_fields=['fingerprint_id'])
-    enrollment_request.status = EnrollmentRequest.Status.COMPLETED
-    enrollment_request.completed_at = timezone.now()
-    enrollment_request.error_message = ''
-    enrollment_request.save(update_fields=['status', 'completed_at', 'error_message'])
+    try:
+        complete_enrollment(enrollment_request, request.device, by=request)
+    except EnrollmentRefused as error:
+        return JsonResponse({'error': str(error)}, status=409)
     return JsonResponse({'status': 'ok', 'message': 'Enrollment completed'})
 
 
@@ -729,9 +725,7 @@ def enrollment_fail_api(request, request_id):
         payload = json.loads(request.body or '{}')
     except json.JSONDecodeError:
         payload = {}
-    enrollment_request.status = EnrollmentRequest.Status.FAILED
-    enrollment_request.error_message = payload.get('message', 'Enrollment failed')
-    enrollment_request.save(update_fields=['status', 'error_message'])
+    enrollment_request = fail_enrollment(enrollment_request, payload.get('message', 'Enrollment failed'))
     return JsonResponse({'status': 'ok', 'message': enrollment_request.error_message})
 
 
@@ -743,7 +737,7 @@ def enrollment_fail_api(request, request_id):
 def enroll_scan_view(request, enrollment_id):
     """Rendering the real-time fingerprint scanning page."""
     enrollment = get_object_or_404(
-        EnrollmentRequest.objects.select_related('employee', 'device'),
+        visible(request, EnrollmentRequest).select_related('employee', 'device'),
         pk=enrollment_id,
     )
 
@@ -1001,9 +995,9 @@ class TimeTrackingDashboardView(EnterpriseContextMixin, TemplateView):
         employee_id = self.request.GET.get('employee')
         
         if employee_id:
-            employees = Employee.objects.filter(pk=employee_id)
+            employees = visible(self.request, Employee).filter(pk=employee_id)
         else:
-            employees = Employee.objects.filter(
+            employees = visible(self.request, Employee).filter(
                 employment_status=Employee.EmploymentStatus.ACTIVE
             ).select_related('department')[:50]
 
@@ -1021,7 +1015,7 @@ class TimeTrackingDashboardView(EnterpriseContextMixin, TemplateView):
         context.update({
             'today': today,
             'summaries': summaries,
-            'employees': Employee.objects.filter(
+            'employees': visible(self.request, Employee).filter(
                 employment_status=Employee.EmploymentStatus.ACTIVE
             ).select_related('department'),
             'selected_employee_id': int(employee_id) if employee_id else None,
@@ -1037,7 +1031,7 @@ class TimeTrackingEmployeeDetailView(EnterpriseContextMixin, DetailView):
     active_nav = 'time_tracking'
 
     def get_queryset(self):
-        return Employee.objects.select_related('department', 'office_location')
+        return visible(self.request, Employee).select_related('department', 'office_location')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1062,13 +1056,13 @@ class TimeTrackingEmployeeDetailView(EnterpriseContextMixin, DetailView):
         engine = TimeTrackingEngine()
         stats = engine.get_dashboard_stats(employee, today)
         
-        daily_summaries = DailyTimeSummary.objects.filter(
+        daily_summaries = visible(self.request, DailyTimeSummary).filter(
             employee=employee,
             date__gte=date_from,
             date__lte=date_to,
         ).select_related('attendance_record').order_by('date')
 
-        monthly = MonthlyTimeSummary.objects.filter(
+        monthly = visible(self.request, MonthlyTimeSummary).filter(
             employee=employee,
             year=date_from.year,
             month=date_from.month,
@@ -1079,7 +1073,7 @@ class TimeTrackingEmployeeDetailView(EnterpriseContextMixin, DetailView):
             ar = ds.attendance_record
             logs = []
             if ar:
-                logs = AttendanceLog.objects.filter(
+                logs = visible(self.request, AttendanceLog).filter(
                     employee=employee, timestamp__date=ds.date
                 ).order_by('timestamp')
             
@@ -1109,7 +1103,7 @@ class TimeTrackingMonthlySummaryView(EnterpriseContextMixin, DetailView):
     active_nav = 'time_tracking'
 
     def get_queryset(self):
-        return Employee.objects.select_related('department', 'office_location')
+        return visible(self.request, Employee).select_related('department', 'office_location')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1118,7 +1112,7 @@ class TimeTrackingMonthlySummaryView(EnterpriseContextMixin, DetailView):
         year = int(self.request.GET.get('year', timezone.localdate().year))
         month = int(self.request.GET.get('month', timezone.localdate().month))
 
-        monthly = MonthlyTimeSummary.objects.filter(
+        monthly = visible(self.request, MonthlyTimeSummary).filter(
             employee=employee,
             year=year,
             month=month,
@@ -1129,7 +1123,7 @@ class TimeTrackingMonthlySummaryView(EnterpriseContextMixin, DetailView):
         start_date = date(year, month, 1)
         end_date = date(year, month, last_day)
 
-        daily_summaries = DailyTimeSummary.objects.filter(
+        daily_summaries = visible(self.request, DailyTimeSummary).filter(
             employee=employee,
             date__gte=start_date,
             date__lte=end_date,
@@ -1157,7 +1151,7 @@ class TimeTrackingAuditTrailView(EnterpriseContextMixin, DetailView):
     active_nav = 'time_tracking'
 
     def get_queryset(self):
-        return Employee.objects.select_related('department', 'office_location')
+        return visible(self.request, Employee).select_related('department', 'office_location')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1168,7 +1162,7 @@ class TimeTrackingAuditTrailView(EnterpriseContextMixin, DetailView):
         if payroll_id:
             from payroll.models import Payroll
             payroll = get_object_or_404(
-                Payroll.objects.select_related('period', 'salary_profile', 'employee'),
+                visible(self.request, Payroll).select_related('period', 'salary_profile', 'employee'),
                 pk=payroll_id,
                 employee=employee
             )

@@ -82,7 +82,7 @@ python manage.py database_in_use | grep -E 'rehearsal(\.sqlite3)?$' && python ma
 python manage.py shell -c "print(Employee.objects.count(), 'employees,', AttendanceLog.objects.count(), 'scans, the newest at', AttendanceLog.objects.order_by('timestamp').values_list('timestamp', flat=True).last())"
 ```
 
-It went well when each change ends with `OK`, and the numbers are right. Remove the copy, and close the Terminal:
+It went well when each change ends with `OK`, and the numbers are right. The update may list records that have no organization yet. [What to do with them](database.md#rows-without-an-organization) is not urgent: they work as before while there is one organization. Remove the copy, and close the Terminal:
 
 ```bash
 cd && rm -f ~/rehearsal.sqlite3 && git -C ~/repositories/biometric-attendace worktree remove --force ~/rehearsal
@@ -137,6 +137,8 @@ Only the deploy script reads these, and it seldom needs them:
 1. Merge the change into `main` on GitHub. This alone does not change the live site.
 2. In cPanel, open **Git Version Control**, then **Manage**, then **Pull or Deploy**.
 3. Press **Update from Remote**, and right after it **Deploy HEAD Commit**. Between the two, the new code is already there without its packages and tables.
+
+If a PC runs the Device Client, update its `device_client` folder right after the site. An older one cannot finish an enrollment any more.
 
 A push straight to the repository in cPanel, instead of GitHub, does step 3 by itself. [How cPanel deploys](https://docs.cpanel.net/knowledge-base/web-services/guide-to-git-deployment/)
 

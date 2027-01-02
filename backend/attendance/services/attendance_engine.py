@@ -216,9 +216,10 @@ class AttendanceEngine:
         )
         return record
 
-    def calculate_date(self, date=None):
+    def calculate_date(self, date=None, employees=None):
         date = date or timezone.localdate()
-        employees = Employee.objects.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
+        employees = Employee.objects.all() if employees is None else employees
+        employees = employees.filter(employment_status=Employee.EmploymentStatus.ACTIVE)
         return [self.calculate_employee_day(employee, date=date) for employee in employees]
 
     def classify(self, date, resolved: ResolvedDay, holiday, leave, logs, breaks):
@@ -409,26 +410,28 @@ class AttendanceEngine:
                 'overtime_minutes': ot_mins,
             }
 
-    def is_scan_allowed(self, employee: Employee) -> tuple[bool, str]:
-        """Check if a new scan is allowed based on duplicate scan prevention policy."""
+    def is_scan_allowed(self, employee: Employee, at=None) -> tuple[bool, str]:
+        """Whether a scan at this time is far enough from the person's other scans.
+
+        ``at`` is when the finger was read, so a scan that arrives late is
+        compared with the scans around it, not with the present moment.
+        """
         policy = self._resolve_policy(employee)
         if not policy.duplicate_scan_prevention:
             return True, ''
 
-        last_scan = (
+        at = at or timezone.now()
+        wait = timedelta(seconds=policy.duplicate_scan_cooldown_seconds)
+        nearest = (
             AttendanceLog.objects
-            .filter(employee=employee, timestamp__date=timezone.localdate())
+            .filter(employee=employee, timestamp__gt=at - wait, timestamp__lt=at + wait)
             .order_by('-timestamp')
             .first()
         )
-        if not last_scan:
+        if nearest is None:
             return True, ''
-
-        elapsed = (timezone.now() - last_scan.timestamp).total_seconds()
-        if elapsed < policy.duplicate_scan_cooldown_seconds:
-            remaining = int(policy.duplicate_scan_cooldown_seconds - elapsed)
-            return False, f'Scan cooldown active. Try again in {remaining}s.'
-        return True, ''
+        remaining = max(1, int((nearest.timestamp + wait - at).total_seconds()))
+        return False, f'Scan cooldown active. Try again in {remaining}s.'
 
     def get_schedule(self, employee, date):
         return (
@@ -497,6 +500,7 @@ class AttendanceEngine:
     def get_holiday(self, employee, date):
         return (
             Holiday.objects.filter(date=date)
+            .filter(Q(company__isnull=True) | Q(company=employee.company_id))
             .filter(Q(department__isnull=True) | Q(department=employee.department))
             .filter(Q(office_location__isnull=True) | Q(office_location=employee.office_location))
             .first()

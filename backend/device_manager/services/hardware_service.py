@@ -40,15 +40,17 @@ from django.db import transaction
 from django.utils import timezone
 
 from attendance.models import (
-    AttendanceLog,
-    AttendanceRecord,
     BiometricDevice,
     DeviceCommand,
     DeviceEvent,
     Employee,
     EnrollmentRequest,
 )
-from attendance.services.attendance_engine import AttendanceEngine
+from attendance.services.ingestion import ingest_scan
+from attendance.services.live import publish
+from organizations.access import organizations_of_device
+
+from . import enrollment as enrollment_service
 
 logger = logging.getLogger('device_manager.hardware')
 
@@ -292,85 +294,50 @@ class HardwareService:
     # High-level enrollment workflow
     # ------------------------------------------------------------------
 
-    def start_enrollment(self, device: BiometricDevice, employee: Employee,
-                         fingerprint_id: int) -> CommandResult:
-        """Full enrollment initiation: create request, create command, send to Arduino."""
-        with transaction.atomic():
-            # Auto-cancel stale enrollments (older than 5 min) that got stuck
-            stale_cutoff = timezone.now() - timezone.timedelta(minutes=5)
-            stale = EnrollmentRequest.objects.filter(
-                employee=employee,
-                status__in=[EnrollmentRequest.Status.PENDING,
-                            EnrollmentRequest.Status.DISPATCHED,
-                            EnrollmentRequest.Status.IN_PROGRESS],
-                requested_at__lt=stale_cutoff,
-            )
-            if stale.exists():
-                stale.update(status=EnrollmentRequest.Status.FAILED,
-                             error_message='Auto-cancelled: stale enrollment timeout',
-                             completed_at=timezone.now())
+    def start_enrollment(self, device: BiometricDevice, employee: Employee, user=None) -> CommandResult:
+        """Choose a slot, create the request and ask the reader for the finger."""
+        try:
+            enrollment, created = enrollment_service.start_enrollment(employee, device, user)
+        except enrollment_service.EnrollmentRefused as error:
+            return CommandResult(False, 0, str(error))
+        if not created:
+            return CommandResult(False, 0, f'Active enrollment already exists (#{enrollment.id})',
+                                 enrollment_id=enrollment.id)
+        return self.dispatch_enrollment(enrollment)
 
-            existing = EnrollmentRequest.objects.filter(
-                employee=employee,
-                status__in=[EnrollmentRequest.Status.PENDING,
-                            EnrollmentRequest.Status.DISPATCHED,
-                            EnrollmentRequest.Status.IN_PROGRESS],
-            ).first()
-            if existing:
-                return CommandResult(False, 0,
-                                     f'Active enrollment already exists (#{existing.id})')
+    def dispatch_enrollment(self, enrollment: EnrollmentRequest) -> CommandResult:
+        """Send the command for a request that waits."""
+        device, employee, fingerprint_id = enrollment.device, enrollment.employee, enrollment.fingerprint_id
+        # Do NOT set device.mode here — the listener process controls
+        # mode switching when it picks up and sends the command.
+        result = self.send_command(
+            device,
+            DeviceCommand.Command.ENROLL,
+            employee=employee,
+            enrollment_request=enrollment,
+            payload={'fingerprint_id': fingerprint_id},
+        )
+        if result.success:
+            enrollment.status = EnrollmentRequest.Status.DISPATCHED
+            enrollment.dispatched_at = timezone.now()
+            enrollment.save(update_fields=['status', 'dispatched_at'])
 
-            enrollment = EnrollmentRequest.objects.create(
-                employee=employee,
+            self._log_event(
+                device, DeviceEvent.EventType.ENROLL_PROGRESS,
+                message=f'Enrollment started for {employee.full_name} (fp_id={fingerprint_id})',
+                employee=employee, enrollment_request=enrollment,
                 fingerprint_id=fingerprint_id,
-                device=device,
             )
-
-            # Do NOT set device.mode here — the listener process controls
-            # mode switching when it picks up and sends the command.
-
-            result = self.send_command(
-                device,
-                DeviceCommand.Command.ENROLL,
-                employee=employee,
-                enrollment_request=enrollment,
-                payload={'fingerprint_id': fingerprint_id},
-            )
-
-            if result.success:
-                enrollment.status = EnrollmentRequest.Status.DISPATCHED
-                enrollment.dispatched_at = timezone.now()
-                enrollment.save(update_fields=['status', 'dispatched_at'])
-
-                self._log_event(
-                    device, DeviceEvent.EventType.ENROLL_PROGRESS,
-                    message=f'Enrollment started for {employee.full_name} (fp_id={fingerprint_id})',
-                    employee=employee, enrollment_request=enrollment,
-                    fingerprint_id=fingerprint_id,
-                )
-            else:
-                enrollment.status = EnrollmentRequest.Status.FAILED
-                enrollment.error_message = result.message
-                enrollment.completed_at = timezone.now()
-                enrollment.save(update_fields=['status', 'error_message', 'completed_at'])
-
-            return CommandResult(
-                result.success, result.command_id,
-                result.message, enrollment_id=enrollment.id,
-            )
+        else:
+            enrollment_service.fail_enrollment(enrollment, result.message)
+        return CommandResult(result.success, result.command_id, result.message, enrollment_id=enrollment.id)
 
     def complete_enrollment(self, enrollment_request: EnrollmentRequest,
                             fingerprint_id: int):
         """Called when Arduino confirms enrollment success."""
         with transaction.atomic():
-            enrollment_request.status = EnrollmentRequest.Status.COMPLETED
-            enrollment_request.completed_at = timezone.now()
-            enrollment_request.error_message = ''
-            enrollment_request.save(update_fields=['status', 'completed_at', 'error_message'])
-
+            enrollment_request = enrollment_service.complete_enrollment(enrollment_request, slot=fingerprint_id)
             employee = enrollment_request.employee
-            employee.fingerprint_id = fingerprint_id
-            employee.save(update_fields=['fingerprint_id'])
 
             device = enrollment_request.device
             if device:
@@ -388,10 +355,7 @@ class HardwareService:
     def fail_enrollment(self, enrollment_request: EnrollmentRequest, error_msg: str):
         """Called when Arduino reports enrollment failure."""
         with transaction.atomic():
-            enrollment_request.status = EnrollmentRequest.Status.FAILED
-            enrollment_request.error_message = error_msg
-            enrollment_request.completed_at = timezone.now()
-            enrollment_request.save(update_fields=['status', 'error_message', 'completed_at'])
+            enrollment_request = enrollment_service.fail_enrollment(enrollment_request, error_msg)
 
             device = enrollment_request.device
             if device:
@@ -436,9 +400,6 @@ class HardwareService:
             message=f'Fingerprint {fingerprint_id} deleted',
             employee=employee, fingerprint_id=fingerprint_id,
         )
-        if employee and employee.fingerprint_id == fingerprint_id:
-            employee.fingerprint_id = None
-            employee.save(update_fields=['fingerprint_id'])
         device.mode = BiometricDevice.Mode.ATTENDANCE
         device.save(update_fields=['mode'])
 
@@ -468,7 +429,13 @@ class HardwareService:
     # Incoming message processing (called by listener or bridge)
     # ------------------------------------------------------------------
 
-    def process_message(self, device: BiometricDevice, raw: str):
+    def process_message(self, device: BiometricDevice, raw: str, organizations=None):
+        """Handle one line from a reader.
+
+        ``organizations`` limits whose finger a scan can be, for a reader that
+        belongs to no organization yet. None means no limit: the line comes from
+        the serial port of the server itself.
+        """
         # Normalize: strip whitespace, handle ATTENDANCE:MATCH:<id> prefix
         raw = raw.strip()
         if not raw:
@@ -493,6 +460,11 @@ class HardwareService:
             'ENROLL_PROGRESS': self._handle_enroll_progress,
             'ENROLL_SUCCESS': self._handle_enroll_success,
             'ENROLL_FAIL': self._handle_enroll_fail,
+            # What the sketch in firmware/biometric_reader really sends.
+            'REG_SUCCESS': self._handle_enroll_success,
+            'REG_FAILED': self._handle_enroll_fail,
+            'ENROLL_PRESS_1': self._handle_enroll_step,
+            'ENROLL_PRESS_2': self._handle_enroll_step,
             'DELETED': self._handle_deleted,
             'DELETE_FAIL': self._handle_delete_fail,
             'MATCH': self._handle_match,
@@ -505,17 +477,29 @@ class HardwareService:
 
         handler = handlers.get(msg.kind)
         if handler:
-            handler(device, msg)
+            if msg.kind == 'MATCH':
+                handler(device, msg, organizations)
+            else:
+                handler(device, msg)
         else:
             print(f"[LISTENER] WARNING: No handler for kind={msg.kind}, logging as RAW")
             self._log_event(device, DeviceEvent.EventType.RAW,
                             message=msg.raw)
 
+    ENROLL_STEPS = {
+        'ENROLL_PRESS_1': 'Place the finger on the sensor',
+        'ENROLL_PRESS_2': 'Remove the finger, then place the same finger again',
+    }
+
+    def _handle_enroll_step(self, device, msg: ProtocolMessage):
+        self._enroll_progress(device, self.ENROLL_STEPS[msg.kind])
+
     def _handle_enroll_progress(self, device, msg: ProtocolMessage):
-        step = msg.parts[1] if len(msg.parts) > 1 else ''
-        message = msg.parts[2] if len(msg.parts) > 2 else msg.raw
+        self._enroll_progress(device, msg.parts[2] if len(msg.parts) > 2 else msg.raw)
+
+    def _enroll_progress(self, device, message):
         enrollment = self._get_active_enrollment(device)
-        event = self._log_event(
+        self._log_event(
             device, DeviceEvent.EventType.ENROLL_PROGRESS,
             message=message, enrollment_request=enrollment,
             fingerprint_id=enrollment.fingerprint_id if enrollment else None,
@@ -529,7 +513,10 @@ class HardwareService:
         fingerprint_id = int(msg.parts[1]) if len(msg.parts) > 1 else None
         enrollment = self._get_active_enrollment(device)
         if enrollment:
-            self.complete_enrollment(enrollment, fingerprint_id or enrollment.fingerprint_id)
+            try:
+                self.complete_enrollment(enrollment, fingerprint_id or enrollment.fingerprint_id)
+            except enrollment_service.EnrollmentRefused as error:
+                self.fail_enrollment(enrollment, str(error))
         else:
             self._log_event(
                 device, DeviceEvent.EventType.ENROLL_SUCCESS,
@@ -547,7 +534,7 @@ class HardwareService:
         fingerprint_id = int(msg.parts[1]) if len(msg.parts) > 1 else None
         employee = None
         if fingerprint_id:
-            employee = Employee.objects.filter(fingerprint_id=fingerprint_id).first()
+            employee = enrollment_service.revoke(device, fingerprint_id)
         self.confirm_deletion(device, fingerprint_id, employee)
 
     def _handle_delete_fail(self, device, msg: ProtocolMessage):
@@ -557,7 +544,7 @@ class HardwareService:
         self._log_event(device, DeviceEvent.EventType.ERROR,
                         message=error_msg, error_message=error_msg)
 
-    def _handle_match(self, device, msg: ProtocolMessage):
+    def _handle_match(self, device, msg: ProtocolMessage, organizations=None):
         fingerprint_id = int(msg.parts[1]) if len(msg.parts) > 1 else None
         score = int(msg.parts[2]) if len(msg.parts) > 2 else 0
 
@@ -573,109 +560,15 @@ class HardwareService:
             )
             return
 
-        # ── 1. Look up employee ──────────────────────────────────────
-        try:
-            employee = Employee.objects.select_related('department').get(fingerprint_id=fingerprint_id)
-            print(f"[MATCH] Employee found: {employee.full_name} ({employee.organization_id})")
-        except Employee.DoesNotExist:
-            print(f"[MATCH] ERROR: No employee with fingerprint_id={fingerprint_id}")
-            self._log_event(
-                device, DeviceEvent.EventType.ATTENDANCE_EVENT,
-                message=f'Match for unregistered fingerprint_id={fingerprint_id}',
-                fingerprint_id=fingerprint_id,
-            )
-            self._push_attendance_broadcast(
-                device, employee=None, fingerprint_id=fingerprint_id,
-                scan_type=None, status='UNKNOWN',
-                message=f'Unregistered fingerprint {fingerprint_id}',
-            )
-            return
-        except Exception as exc:
-            print(f"[MATCH] ERROR: Database lookup failed: {exc}")
-            self._log_event(
-                device, DeviceEvent.EventType.ERROR,
-                message=f'Employee lookup error: {exc}',
-                error_message=str(exc),
-                fingerprint_id=fingerprint_id,
-            )
-            return
-
-        # ── 1b. Duplicate scan prevention ────────────────────────────
-        engine = AttendanceEngine()
-        allowed, cooldown_msg = engine.is_scan_allowed(employee)
-        if not allowed:
-            print(f"[MATCH] Scan rejected: {cooldown_msg}")
-            self._log_event(
-                device, DeviceEvent.EventType.ATTENDANCE_EVENT,
-                message=f'Scan rejected for {employee.full_name}: {cooldown_msg}',
-                employee=employee, fingerprint_id=fingerprint_id,
-            )
-            self._push_attendance_broadcast(
-                device, employee=employee, fingerprint_id=fingerprint_id,
-                scan_type=None, status='COOLDOWN',
-                message=cooldown_msg,
-            )
-            return
-
-        # ── 2. Determine scan type (IN / OUT) ────────────────────────
-        today = timezone.localdate()
-        last_scan = (
-            AttendanceLog.objects
-            .filter(employee=employee, timestamp__date=today)
-            .order_by('-timestamp')
-            .first()
+        # The slot is all that the reader knows. Everything else is decided by the
+        # service that every scan goes through.
+        if device.organization_id:
+            organizations = organizations_of_device(device)
+        result = ingest_scan(
+            fingerprint_id, device=device, organizations=organizations,
+            payload={'message': msg.raw, 'score': score}, source='serial',
         )
-        scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-        print(f"[MATCH] Scan type: {scan_type} (last scan today: {last_scan})")
-
-        # ── 3. Create AttendanceLog ──────────────────────────────────
-        try:
-            log_entry = AttendanceLog.objects.create(employee=employee, scan_type=scan_type)
-            print(f"[MATCH] AttendanceLog created: id={log_entry.id}, timestamp={log_entry.timestamp}")
-        except Exception as exc:
-            print(f"[MATCH] ERROR: Failed to create AttendanceLog: {exc}")
-            self._log_event(
-                device, DeviceEvent.EventType.ERROR,
-                message=f'AttendanceLog creation failed for {employee.full_name}: {exc}',
-                employee=employee, error_message=str(exc),
-                fingerprint_id=fingerprint_id,
-            )
-            return
-
-        # ── 4. Calculate / update AttendanceRecord ────────────────────
-        try:
-            record = engine.calculate_employee_day(employee, today)
-            print(f"[MATCH] AttendanceRecord updated: status={record.status}, "
-                  f"worked={record.worked_minutes}min, late={record.minutes_late}min, "
-                  f"overtime={record.overtime_minutes}min")
-        except Exception as exc:
-            print(f"[MATCH] ERROR: AttendanceEngine failed: {exc}")
-            self._log_event(
-                device, DeviceEvent.EventType.ERROR,
-                message=f'AttendanceEngine failed for {employee.full_name}: {exc}',
-                employee=employee, error_message=str(exc),
-                fingerprint_id=fingerprint_id,
-            )
-            return
-
-        # ── 5. Log the device event ──────────────────────────────────
-        self._log_event(
-            device, DeviceEvent.EventType.ATTENDANCE_EVENT,
-            message=f'{scan_type} for {employee.full_name} ({employee.organization_id}) '
-                    f'score={score} status={record.status}',
-            employee=employee, fingerprint_id=fingerprint_id,
-            payload={'score': score, 'scan_type': scan_type, 'status': record.status},
-        )
-        print(f"[MATCH] DeviceEvent logged")
-
-        # ── 6. Broadcast to WebSocket dashboard ──────────────────────
-        self._push_attendance_broadcast(
-            device, employee=employee, fingerprint_id=fingerprint_id,
-            scan_type=scan_type, status=record.status,
-            message=f"{'Welcome' if scan_type == 'IN' else 'Goodbye'}, {employee.full_name}",
-        )
-        print(f"[MATCH] WebSocket broadcast sent")
-        print(f"[MATCH] DONE — {employee.full_name} {scan_type} recorded as {record.status}\n")
+        print(f"[MATCH] {result.outcome}: {result.message or result.greeting}")
 
     def _handle_no_match(self, device, msg: ProtocolMessage):
         print(f"\n[NO_MATCH] Raw message: {msg.raw}")
@@ -861,7 +754,7 @@ class HardwareService:
                 'template_count': device.template_count,
                 'last_seen_at': timestamp,
             })
-            async_to_sync(channel_layer.group_send)('device_dashboard', {
+            publish('device_dashboard', device.organization_id, {
                 'type': 'dashboard.device_status',
                 'device_id': str(device.pk),
                 'status': device.status,
@@ -957,7 +850,7 @@ class HardwareService:
 
                 async_to_sync(channel_layer.group_send)(enrollment_group, enrollment_data)
 
-                async_to_sync(channel_layer.group_send)('device_dashboard', {
+                publish('device_dashboard', device.organization_id, {
                     'type': 'dashboard.enrollment_update',
                     'enrollment_id': enrollment_id,
                     'employee_name': employee_name,
@@ -966,49 +859,6 @@ class HardwareService:
                 })
         except Exception as exc:
             logger.warning('WS broadcast failed (push_to_channel): %s: %s', type(exc).__name__, exc)
-
-    def _push_attendance_broadcast(self, device, employee, fingerprint_id,
-                                   scan_type, status, message=''):
-        """Broadcast attendance events to the main dashboard WebSocket group.
-
-        This powers the Live Biometric Activity table on the dashboard.
-        """
-        channel_layer = self._get_channel_layer()
-        if channel_layer is None:
-            return
-
-        timestamp = timezone.now().isoformat()
-        payload = {
-            'type': 'dashboard.attendance_event',
-            'device_id': device.device_id,
-            'device_name': device.name,
-            'fingerprint_id': fingerprint_id,
-            'employee_id': employee.pk if employee else None,
-            'employee_name': employee.full_name if employee else None,
-            'organization_id': employee.organization_id if employee else None,
-            'department': employee.department.name if employee and employee.department else None,
-            'job_title': employee.job_title if employee else None,
-            'scan_type': scan_type,
-            'status': status,
-            'message': message,
-            'timestamp': timestamp,
-        }
-
-        # Main dashboard group (Live Biometric Activity table)
-        try:
-            async_to_sync(channel_layer.group_send)('dashboard_live_activity', payload)
-
-            async_to_sync(channel_layer.group_send)(f'device_{device.pk}', payload)
-
-            async_to_sync(channel_layer.group_send)('notifications', {
-                'type': 'notification.new',
-                'title': f'{"Check-In" if scan_type == "IN" else "Check-Out"}',
-                'message': message,
-                'level': 'INFO',
-                'timestamp': timestamp,
-            })
-        except Exception as exc:
-            logger.warning('WS broadcast failed (attendance): %s: %s', type(exc).__name__, exc)
 
 
 # ---------------------------------------------------------------------------

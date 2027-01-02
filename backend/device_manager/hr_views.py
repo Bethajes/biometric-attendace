@@ -27,7 +27,11 @@ from attendance.models import (
     Employee,
     EnrollmentRequest,
 )
+from attendance.services.audit import CREATE, DELETE, UPDATE, record_audit
 from attendance.views import EnterpriseContextMixin, EnterpriseListMixin
+from organizations.access import home_organization, visible
+
+from .services.credentials import revoke_keys
 
 logger = logging.getLogger('device_manager.hr_views')
 
@@ -44,7 +48,7 @@ class CloudDeviceListView(EnterpriseContextMixin, ListView):
     paginate_by = 15
 
     def get_queryset(self):
-        return BiometricDevice.objects.filter(
+        return visible(self.request, BiometricDevice).filter(
             organization__isnull=False,
         ).select_related('organization').order_by('name')
 
@@ -55,7 +59,7 @@ class CloudDeviceListView(EnterpriseContextMixin, ListView):
             'device_count': devices.count(),
             'online_count': devices.filter(status=BiometricDevice.Status.ONLINE).count(),
             'pending_count': devices.filter(status=BiometricDevice.Status.PENDING).count(),
-            'all_devices': BiometricDevice.objects.filter(
+            'all_devices': visible(self.request, BiometricDevice).filter(
                 organization__isnull=False,
             ).exclude(
                 status=BiometricDevice.Status.DISABLED,
@@ -92,9 +96,7 @@ def api_create_cloud_device(request):
     if not name:
         return JsonResponse({'error': 'Device name is required'}, status=400)
 
-    # Get the user's organization (first Company the user has access to)
-    from organizations.models import Company
-    organization = Company.objects.filter(is_active=True).first()
+    organization = home_organization(request.user)
     if not organization:
         return JsonResponse({'error': 'No organization found'}, status=400)
 
@@ -117,6 +119,7 @@ def api_create_cloud_device(request):
         pairing_code_expires_at=pairing_expires,
     )
 
+    record_audit(request, CREATE, device)
     logger.info(
         'Cloud device created: %s (%s) by %s',
         device.name, device.device_id, request.user.username,
@@ -143,7 +146,7 @@ def api_regenerate_pairing_code(request, device_id):
 
     Expects: POST with CSRF token
     """
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
 
     device.pairing_code = BiometricDevice.generate_pairing_code()
     device.pairing_code_expires_at = timezone.now() + timedelta(hours=24)
@@ -151,6 +154,7 @@ def api_regenerate_pairing_code(request, device_id):
     device.save(update_fields=[
         'pairing_code', 'pairing_code_expires_at', 'pairing_code_used',
     ])
+    record_audit(request, UPDATE, device, changes={'pairing_code': {'before': None, 'after': 'hidden'}})
 
     return JsonResponse({
         'status': 'ok',
@@ -171,7 +175,7 @@ def api_test_device(request, device_id):
     This sends a DEVICE_STATUS command to the device. If the device responds
     within a reasonable time, it's working.
     """
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
 
     if device.status not in (BiometricDevice.Status.ONLINE, BiometricDevice.Status.BUSY):
         return JsonResponse({
@@ -221,7 +225,7 @@ def api_toggle_device(request, device_id):
 
     Expects JSON: { "action": "disable" | "enable" }
     """
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
 
     try:
         data = json.loads(request.body or '{}')
@@ -239,6 +243,7 @@ def api_toggle_device(request, device_id):
         device.last_error = ''
 
     device.save(update_fields=['status', 'is_active', 'last_error'])
+    record_audit(request, UPDATE, device, changes={'is_active': {'before': not device.is_active, 'after': device.is_active}})
 
     DeviceEvent.objects.create(
         device=device,
@@ -260,13 +265,13 @@ def api_toggle_device(request, device_id):
 @json_for(HR_TEAM)
 def api_remove_device(request, device_id):
     """Soft-delete a device (marks as disabled and inactive)."""
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     device.status = BiometricDevice.Status.DISABLED
     device.is_active = False
-    # None, not '': the column is unique, so two removed devices cannot share ''.
-    device.api_key = None
+    revoke_keys(device)
     # A code that was never used must not bring the device back.
     device.pairing_code_used = True
-    device.save(update_fields=['status', 'is_active', 'api_key', 'pairing_code_used'])
+    device.save(update_fields=['status', 'is_active', 'pairing_code_used'])
+    record_audit(request, DELETE, device, changes={}, reason='Removed from the list of readers')
 
     return JsonResponse({'status': 'removed'})

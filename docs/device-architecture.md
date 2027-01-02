@@ -1,6 +1,6 @@
 # Devices and fingerprint reader
 
-How the reader and the server work together since the urgent fixes (pull request 2), checked on 1 January 2027.
+How today's USB reader and the server work together since phase 2, checked on 2 January 2027. The protocol for the coming network terminal is in [device-protocol.md](device-protocol.md).
 
 > [!IMPORTANT]
 > No physical reader was available. The results below come from the real firmware source, compiled for a PC and run against a simulated sensor. They show how the software behaves. They do not show sensor quality, wiring or timing on real hardware.
@@ -28,18 +28,21 @@ Matching happens inside the sensor. Only the slot number and a score cross the U
 | --- | --- | --- | --- |
 | Start it | "Connect" in the web app, in Chrome or Edge, while an HR officer or administrator is signed in | `python -m device_client` | `python manage.py listen_devices` |
 | Connect | Works | Pairing with a code fails. Works with a [key made in Django admin](access-control.md#fingerprint-readers) | Works |
-| Enroll a finger | Works | The finger is stored, but the request stays "dispatched" | The finger is stored, but the server never learns it. It keeps asking the reader to enroll, so nobody can clock in. |
-| Scan while online | Works | Works | Works, without recording which device it was |
-| Scan during an outage | Lost | Kept, then saved with the time of the upload | Not applicable |
+| Enroll a finger | Works | Works | Works |
+| Scan while online | Works | Works | Works |
+| Scan during an outage | Lost | Kept, then saved with the time of the scan | Not applicable |
 
 Known faults in this area:
 
-- **Different message names.** The sketch reports enrollment with `REG_SUCCESS` and `REG_FAILED`. The Device Client and the listener wait for `SUCCESS_ENROLL` and `ENROLL_FAIL`, so they never see the result. The browser understands the names the sketch uses.
-- **Enrolling also clocks the person in.** The finger is still on the sensor when the reader returns to attendance mode.
 - **Repeated matches.** The reader sends a match about once a second while the finger stays on the glass. The server ignores repeats for 60 seconds.
-- **Scans refused by the server** (an error or a busy answer) are not kept by the Device Client. It stores a scan only when there is no connection at all.
-- **Slot 128.** The server can hand out slot 128, which the reader refuses, even when lower slots are free.
+- **Scans that arrive late** are stored with the right time, but the scans after them are not decided again. So check-in and check-out can be the wrong way round after an outage.
 - **The same finger** can be enrolled for two people, because the sketch does not search for an existing match first.
+
+**Update the Device Client together with the server.** A finger now counts as enrolled only when the reader confirms it, and an older Device Client never passes that on.
+
+## Who a slot belongs to
+
+A slot names a person only together with the reader it is in (`BiometricEnrollment`), so two readers can both use slot 5. A new finger names nobody until the reader has confirmed it. A scan within 10 seconds of enrolling does not count, because the finger is still on the glass.
 
 ## Serial messages
 
@@ -76,10 +79,12 @@ All are under `/devices/api/v2/` and expect `Authorization: Bearer <key>`.
 | `pair/` | POST | Exchange a pairing code for a key |
 | `heartbeat/` | POST | Report status, receive commands and enrollments |
 | `status/` | GET | Read the device's own record |
-| `attendance/` | POST | Send a scan: `fingerprint_id` and `event_id` |
+| `attendance/` | POST | Send a scan: `fingerprint_id`, `event_id`, and if known `timestamp`, `sequence_number` and `clock_reliable` |
 | `commands/`, `commands/<id>/ack/` | GET, POST | Fetch and confirm commands |
 | `enrollment/next/`, `enrollment/<id>/complete/`, `enrollment/<id>/fail/` | GET, POST | Enrollment |
 | `message/` | POST | Forward a raw line from the reader |
+
+The answer for a scan has a `status`: `success`, `duplicate`, `cooldown`, `unknown` or `refused` (with a `reason`). The Device Client keeps a scan until it gets one of these.
 
 The web app has no page that registers a device or shows a pairing code. Django admin registers a device and makes its key.
 

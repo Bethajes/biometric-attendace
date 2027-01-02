@@ -8,32 +8,50 @@ The browser reads the Arduino serial and relays parsed events to these endpoints
 
 import json
 import logging
-import uuid
 
-from django.db import transaction
+from django.db.models import F
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from api.permissions import HR_TEAM, json_for
 from attendance.models import (
-    AttendanceLog,
     BiometricDevice,
     DeviceCommand,
     DeviceEvent,
     Employee,
     EnrollmentRequest,
 )
+from attendance.services.ingestion import ingest_scan
+from attendance.services.scan_messages import ScanDetailsError, scan_answer, scan_details, scan_refusal
+from organizations.access import organizations_for_scan, visible
+
+from .services.enrollment import (
+    ACTIVE_REQUESTS,
+    EnrollmentRefused,
+    complete_enrollment,
+    fail_enrollment,
+    next_request,
+    record_enrollment,
+    requests_for,
+)
 
 logger = logging.getLogger('device_manager.webserial_api')
 
 
-def _get_device(device_id):
-    """Fetch device by pk or return None."""
+def _get_device(request, device_id):
+    """A reader of this person's organization, or None."""
     try:
-        return BiometricDevice.objects.select_related('organization').get(pk=device_id)
-    except BiometricDevice.DoesNotExist:
+        return visible(request, BiometricDevice).select_related('organization').get(pk=device_id)
+    except (BiometricDevice.DoesNotExist, TypeError, ValueError):
         return None
+
+
+def active_requests(device):
+    """Enrollments that are going on at this reader, its own before unclaimed ones."""
+    return requests_for(device).filter(status__in=ACTIVE_REQUESTS).order_by(
+        F('device').asc(nulls_last=True), 'requested_at',
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -56,24 +74,22 @@ def api_webserial_pair(request):
     device_id = data.get('device_id')
     port_info = data.get('port_info', '')
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
     if device.status == BiometricDevice.Status.DISABLED:
         return JsonResponse({'error': 'Device is disabled'}, status=403)
 
-    with transaction.atomic():
-        device.api_key = BiometricDevice.generate_api_key()
-        device.client_version = 'webserial-1.0'
-        device.pairing_code_used = True
-        device.status = BiometricDevice.Status.ONLINE
-        device.last_seen_at = timezone.now()
-        device.serial_port = port_info[:120] if port_info else device.serial_port
-        device.save(update_fields=[
-            'api_key', 'client_version', 'pairing_code_used',
-            'status', 'last_seen_at', 'serial_port',
-        ])
+    # The browser works with the session of the person, so the reader gets no key.
+    device.client_version = 'webserial-1.0'
+    device.pairing_code_used = True
+    device.status = BiometricDevice.Status.ONLINE
+    device.last_seen_at = timezone.now()
+    device.serial_port = port_info[:120] if port_info else device.serial_port
+    device.save(update_fields=[
+        'client_version', 'pairing_code_used', 'status', 'last_seen_at', 'serial_port',
+    ])
 
     DeviceEvent.objects.create(
         device=device,
@@ -109,13 +125,14 @@ def api_webserial_attendance(request):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
     device_id = data.get('device_id')
-    fingerprint_id = data.get('fingerprint_id')
-    event_id = data.get('event_id', f'ws-{uuid.uuid4().hex[:12]}')
-
-    if not device_id or fingerprint_id is None:
+    if not device_id or data.get('fingerprint_id') is None:
         return JsonResponse({'error': 'device_id and fingerprint_id required'}, status=400)
+    try:
+        scan = scan_details(data)
+    except ScanDetailsError as error:
+        return JsonResponse({'error': str(error)}, status=400)
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -126,124 +143,14 @@ def api_webserial_attendance(request):
     device.last_seen_at = timezone.now()
     device.save(update_fields=['last_seen_at'])
 
-    # Idempotency check
-    existing = DeviceEvent.objects.filter(
-        device=device,
-        event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-        payload__event_id=event_id,
-    ).exists()
-    if existing:
-        return JsonResponse({'status': 'duplicate', 'message': 'Event already processed'})
-
-    # Resolve employee
-    try:
-        employee = Employee.objects.select_related('department').get(
-            fingerprint_id=fingerprint_id,
-        )
-    except Employee.DoesNotExist:
-        logger.warning(
-            'Unknown fingerprint %s from Web Serial device %s',
-            fingerprint_id, device.device_id,
-        )
-        DeviceEvent.objects.create(
-            device=device,
-            event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-            message=f'Unknown fingerprint_id={fingerprint_id} (Web Serial)',
-            fingerprint_id=fingerprint_id,
-            payload={'event_id': event_id, 'source': 'webserial'},
-        )
-        return JsonResponse({
-            'error': 'Fingerprint not registered',
-            'fingerprint_id': fingerprint_id,
-        }, status=404)
-
-    # Cooldown check
-    from attendance.services.attendance_engine import AttendanceEngine
-    engine = AttendanceEngine()
-    allowed, cooldown_msg = engine.is_scan_allowed(employee)
-    if not allowed:
-        return JsonResponse({'error': cooldown_msg, 'status': 'cooldown'}, status=429)
-
-    today = timezone.localdate()
-    last_scan = (
-        AttendanceLog.objects
-        .filter(employee=employee, timestamp__date=today)
-        .order_by('-timestamp')
-        .first()
+    result = ingest_scan(
+        device=device, organizations=organizations_for_scan(request, device),
+        payload=data, source='Web Serial', **scan,
     )
-    scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-
-    log_entry = AttendanceLog.objects.create(
-        employee=employee,
-        scan_type=scan_type,
-        biometric_method=AttendanceLog.BiometricMethod.FINGERPRINT,
-        verification_status=AttendanceLog.VerificationStatus.VERIFIED,
-        fingerprint_id=fingerprint_id,
-        device=device,
-        source=AttendanceLog.ScanSource.BIOMETRIC,
-    )
-
-    record = engine.calculate_employee_day(employee, today)
-
-    # Broadcast to dashboard live activity WebSocket group
-    try:
-        from channels.layers import get_channel_layer
-        from asgiref.sync import async_to_sync
-        channel_layer = get_channel_layer()
-        if channel_layer:
-            async_to_sync(channel_layer.group_send)(
-                'dashboard_live_activity',
-                {
-                    'type': 'dashboard.attendance.event',
-                    'device_id': device.device_id,
-                    'device_name': device.name,
-                    'fingerprint_id': fingerprint_id,
-                    'employee_id': employee.id,
-                    'employee_name': employee.full_name,
-                    'organization_id': employee.organization_id or '',
-                    'department': employee.department.name if employee.department else 'Unassigned',
-                    'job_title': employee.job_title or '',
-                    'scan_type': scan_type,
-                    'status': record.status,
-                    'message': f'{scan_type} for {employee.full_name}',
-                    'timestamp': log_entry.timestamp.isoformat(),
-                },
-            )
-    except Exception:
-        logger.exception('Failed to broadcast dashboard live activity')
-
-    DeviceEvent.objects.create(
-        device=device,
-        employee=employee,
-        event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-        message=f'{scan_type} for {employee.full_name} (Web Serial) status={record.status}',
-        fingerprint_id=fingerprint_id,
-        payload={
-            'event_id': event_id,
-            'scan_type': scan_type,
-            'status': record.status,
-            'source': 'webserial',
-        },
-    )
-
-    logger.info(
-        'Web Serial attendance: %s %s fp=%s device=%s status=%s',
-        employee.full_name, scan_type, fingerprint_id,
-        device.device_id, record.status,
-    )
-
-    return JsonResponse({
-        'status': 'success',
-        'message': f"{'Goodbye' if scan_type == 'OUT' else 'Welcome'}, {employee.first_name}!",
-        'employee': {
-            'id': employee.id,
-            'name': employee.full_name,
-            'department': employee.department.name if employee.department else 'N/A',
-        },
-        'scan_type': scan_type,
-        'attendance_status': record.status,
-        'timestamp': log_entry.timestamp.isoformat(),
-    }, status=201)
+    refusal = scan_refusal(result)
+    if refusal:
+        return JsonResponse(refusal[0], status=refusal[1])
+    return JsonResponse(scan_answer(result), status=201)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -273,7 +180,7 @@ def api_webserial_enrollment_complete(request):
     if not device_id or fingerprint_id is None:
         return JsonResponse({'error': 'device_id and fingerprint_id required'}, status=400)
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -281,49 +188,18 @@ def api_webserial_enrollment_complete(request):
     device.save(update_fields=['last_seen_at'])
 
     bound_employee = None
-    enrollment = None
-
-    # Path 1: Find an active EnrollmentRequest for this fingerprint_id
-    enrollment = EnrollmentRequest.objects.filter(
-        fingerprint_id=fingerprint_id,
-        status__in=[
-            EnrollmentRequest.Status.PENDING,
-            EnrollmentRequest.Status.DISPATCHED,
-            EnrollmentRequest.Status.IN_PROGRESS,
-        ],
-    ).select_related('employee').first()
-
-    if enrollment:
-        enrollment.employee.fingerprint_id = fingerprint_id
-        enrollment.employee.save(update_fields=['fingerprint_id'])
-        enrollment.status = EnrollmentRequest.Status.COMPLETED
-        enrollment.completed_at = timezone.now()
-        enrollment.error_message = ''
-        enrollment.save(update_fields=['status', 'completed_at', 'error_message'])
-        bound_employee = enrollment.employee
-
-    # Path 2: Direct Web Serial enrollment — bind via employee_id
-    elif employee_id:
-        try:
-            employee = Employee.objects.get(pk=employee_id)
-            employee.fingerprint_id = fingerprint_id
-            employee.save(update_fields=['fingerprint_id'])
-            bound_employee = employee
-
-            # Mark any pending enrollment for this employee as completed
-            EnrollmentRequest.objects.filter(
-                employee=employee,
-                status__in=[
-                    EnrollmentRequest.Status.PENDING,
-                    EnrollmentRequest.Status.DISPATCHED,
-                ],
-            ).update(
-                status=EnrollmentRequest.Status.COMPLETED,
-                completed_at=timezone.now(),
-                fingerprint_id=fingerprint_id,
-            )
-        except Employee.DoesNotExist:
-            return JsonResponse({'error': 'Employee not found'}, status=404)
+    enrollment = active_requests(device).filter(fingerprint_id=fingerprint_id).first()
+    try:
+        if enrollment:
+            bound_employee = complete_enrollment(enrollment, device, by=request).employee
+        elif employee_id:
+            # A finger that was stored without asking the server first.
+            bound_employee = visible(request, Employee).filter(pk=employee_id).first()
+            if bound_employee is None:
+                return JsonResponse({'error': 'Employee not found'}, status=404)
+            record_enrollment(bound_employee, device, int(fingerprint_id), by=request)
+    except EnrollmentRefused as error:
+        return JsonResponse({'error': str(error)}, status=409)
 
     event_msg = (
         f'Enrollment completed via Web Serial for '
@@ -367,27 +243,16 @@ def api_webserial_enrollment_fail(request):
     device_id = data.get('device_id')
     message = data.get('message', 'Enrollment failed')
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
     device.last_seen_at = timezone.now()
     device.save(update_fields=['last_seen_at'])
 
-    enrollment = EnrollmentRequest.objects.filter(
-        status__in=[
-            EnrollmentRequest.Status.PENDING,
-            EnrollmentRequest.Status.DISPATCHED,
-            EnrollmentRequest.Status.IN_PROGRESS,
-        ],
-    ).select_related('employee').first()
-
+    enrollment = active_requests(device).first()
     if enrollment:
-        enrollment.status = EnrollmentRequest.Status.FAILED
-        enrollment.error_message = message
-        enrollment.completed_at = timezone.now()
-        enrollment.save(update_fields=['status', 'error_message', 'completed_at'])
-
+        enrollment = fail_enrollment(enrollment, message)
         DeviceEvent.objects.create(
             device=device,
             employee=enrollment.employee,
@@ -419,7 +284,7 @@ def api_webserial_heartbeat(request):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
     device_id = data.get('device_id')
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -459,13 +324,7 @@ def api_webserial_heartbeat(request):
         'raw_command': cmd.raw_command,
     } for cmd in pending_commands]
 
-    from django.db.models import Q
-
-    pending_enrollment = EnrollmentRequest.objects.filter(
-        status=EnrollmentRequest.Status.PENDING,
-    ).filter(
-        Q(device__isnull=True) | Q(device=device),
-    ).order_by('requested_at').first()
+    pending_enrollment = next_request(device)
 
     enrollment_payload = None
     if pending_enrollment:
@@ -503,7 +362,7 @@ def api_webserial_raw(request):
     device_id = data.get('device_id')
     message = data.get('message', '')
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -539,7 +398,7 @@ def api_webserial_error(request):
     device_id = data.get('device_id')
     message = data.get('message', 'Unknown error')
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -582,7 +441,7 @@ def api_webserial_command(request):
     payload = data.get('payload', {})
     employee_id = data.get('employee_id')
 
-    device = _get_device(device_id)
+    device = _get_device(request, device_id)
     if not device:
         return JsonResponse({'error': 'Device not found'}, status=404)
 
@@ -598,7 +457,7 @@ def api_webserial_command(request):
 
     employee = None
     if employee_id:
-        employee = Employee.objects.filter(pk=employee_id).first()
+        employee = visible(request, Employee).filter(pk=employee_id).first()
 
     enrollment = None
     if command == 'ENROLL' and employee:

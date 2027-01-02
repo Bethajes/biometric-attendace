@@ -1,3 +1,4 @@
+import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -9,21 +10,76 @@ from django.urls import reverse
 from django.utils import timezone
 
 
-class OfficeLocation(models.Model):
-    name = models.CharField(max_length=120, unique=True)
+def company_field(related_name):
+    """The organization that a row belongs to.
+
+    Empty only on rows from before there was more than one organization, until
+    ``manage.py assign_organizations`` has given them one. It becomes required in
+    a later release.
+    """
+    return models.ForeignKey(
+        'organizations.Company', on_delete=models.PROTECT, null=True, blank=True,
+        related_name=related_name, verbose_name='organization',
+    )
+
+
+def unique_in_organization(field, name):
+    """``field`` is unique inside one organization, and among rows without one."""
+    return [
+        models.UniqueConstraint(fields=['company', field], name=f'{name}_in_organization'),
+        models.UniqueConstraint(
+            fields=[field], condition=models.Q(company__isnull=True), name=f'{name}_without_organization',
+        ),
+    ]
+
+
+class OrganizationOwned(models.Model):
+    """Fills in the organization of a new row where there is no doubt about it."""
+
+    #: Links whose organization is also the organization of this row.
+    organization_from = ()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if self.company_id is None and kwargs.get('update_fields') is None:
+            self.company_id = self.certain_organization()
+        super().save(*args, **kwargs)
+
+    def certain_organization(self):
+        from organizations.access import only_organization_id, organization_id_of
+
+        for name in self.organization_from:
+            linked = getattr(self, name)
+            organization_id = linked and organization_id_of(linked)
+            if organization_id:
+                return organization_id
+        return only_organization_id()
+
+
+class OfficeLocation(OrganizationOwned):
+    organization_from = ('branch',)
+
+    company = company_field('office_locations')
+    branch = models.ForeignKey(
+        'organizations.Branch', on_delete=models.SET_NULL, null=True, blank=True, related_name='office_locations',
+    )
+    name = models.CharField(max_length=120)
     address = models.CharField(max_length=255, blank=True)
     city = models.CharField(max_length=100, blank=True)
     state = models.CharField(max_length=100, blank=True)
-    country = models.CharField(max_length=100, default='US')
+    country = models.CharField(max_length=100, default='Ethiopia')
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     geo_fence_radius_meters = models.PositiveIntegerField(default=100)
-    timezone = models.CharField(max_length=64, default='UTC')
+    timezone = models.CharField(max_length=64, default='Africa/Addis_Ababa')
     is_headquarters = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ['name']
+        constraints = unique_in_organization('name', 'location_name')
         verbose_name = 'Office Location'
         verbose_name_plural = 'Office Locations'
 
@@ -31,8 +87,9 @@ class OfficeLocation(models.Model):
         return self.name
 
 
-class AttendancePolicy(models.Model):
-    name = models.CharField(max_length=150, unique=True)
+class AttendancePolicy(OrganizationOwned):
+    company = company_field('attendance_policies')
+    name = models.CharField(max_length=150)
     description = models.TextField(blank=True)
     grace_period_minutes = models.PositiveIntegerField(default=5)
     late_threshold_minutes = models.PositiveIntegerField(default=15)
@@ -56,6 +113,7 @@ class AttendancePolicy(models.Model):
 
     class Meta:
         ordering = ['name']
+        constraints = unique_in_organization('name', 'policy_name')
         verbose_name = 'Attendance Policy'
         verbose_name_plural = 'Attendance Policies'
 
@@ -63,7 +121,7 @@ class AttendancePolicy(models.Model):
         return self.name
 
 
-class Employee(models.Model):
+class Employee(OrganizationOwned):
     """A person whose work is recorded.
 
     Somebody who leaves is set to Resigned or Terminated, never deleted. So the
@@ -93,7 +151,17 @@ class Employee(models.Model):
         OTHER = 'OTHER', 'Other'
         PREFER_NOT_TO_SAY = 'PNS', 'Prefer not to say'
 
-    organization_id = models.CharField(max_length=50, unique=True)
+    organization_from = ('department', 'team', 'manager')
+
+    company = company_field('employees')
+    public_id = models.UUIDField(
+        default=uuid.uuid4, null=True, unique=True, editable=False,
+        help_text='Names this person outside the system without giving away a number that can be guessed.',
+    )
+    organization_id = models.CharField(
+        'employee number', max_length=50,
+        help_text='The number that the organization gave this person. Unique inside one organization.',
+    )
     first_name = models.CharField(max_length=50)
     last_name = models.CharField(max_length=50)
     email = models.EmailField(blank=True)
@@ -128,7 +196,10 @@ class Employee(models.Model):
         related_name='employees',
         help_text='Default weekly work pattern used when no dated EmployeeSchedule applies.',
     )
-    fingerprint_id = models.IntegerField(unique=True, null=True, blank=True)
+    fingerprint_id = models.IntegerField(
+        null=True, blank=True, db_index=True,
+        help_text='Slot of the latest enrolled finger. Which finger is in which reader: see Biometric enrollments.',
+    )
     face_profile = models.ImageField(upload_to='employees/faces/', blank=True, null=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
@@ -141,6 +212,7 @@ class Employee(models.Model):
             models.Index(fields=['manager', 'employment_status']),
             models.Index(fields=['employment_type', 'employment_status']),
         ]
+        constraints = unique_in_organization('organization_id', 'employee_number')
         ordering = ['first_name', 'last_name']
         verbose_name = 'Employee'
         verbose_name_plural = 'Employees'
@@ -166,8 +238,9 @@ class Employee(models.Model):
         return reverse('employee_detail', kwargs={'pk': self.pk})
 
 
-class Shift(models.Model):
-    name = models.CharField(max_length=120, unique=True)
+class Shift(OrganizationOwned):
+    company = company_field('shifts')
+    name = models.CharField(max_length=120)
     start_time = models.TimeField()
     end_time = models.TimeField()
     grace_period_minutes = models.PositiveIntegerField(default=5)
@@ -181,6 +254,7 @@ class Shift(models.Model):
 
     class Meta:
         ordering = ['start_time', 'name']
+        constraints = unique_in_organization('name', 'shift_name')
         verbose_name = 'Shift'
         verbose_name_plural = 'Shifts'
 
@@ -242,7 +316,7 @@ class EmployeeSchedule(models.Model):
         return getattr(self, self.WEEKDAY_FIELDS[date.weekday()])
 
 
-class Schedule(models.Model):
+class Schedule(OrganizationOwned):
     """HR-managed work pattern assigned directly to employees.
 
     Database-agnostic by design: ``working_days`` is a JSONField holding
@@ -260,6 +334,7 @@ class Schedule(models.Model):
 
     DAY_LABELS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
 
+    company = company_field('work_schedules')
     name = models.CharField(max_length=100)
     shift_type = models.CharField(
         max_length=20, choices=ShiftType.choices, default=ShiftType.FIXED, db_index=True
@@ -331,7 +406,9 @@ class Schedule(models.Model):
         return (Decimal(minutes) / Decimal(60)).quantize(Decimal('0.01'))
 
 
-class ScheduleTemplate(models.Model):
+class ScheduleTemplate(OrganizationOwned):
+    organization_from = ('shift',)
+
     class TemplateType(models.TextChoices):
         WEEKLY = 'WEEKLY', 'Weekly'
         ROTATING = 'ROTATING', 'Rotating'
@@ -339,6 +416,7 @@ class ScheduleTemplate(models.Model):
         SPLIT = 'SPLIT', 'Split Shift'
         FLEXIBLE = 'FLEXIBLE', 'Flexible'
 
+    company = company_field('schedule_templates')
     name = models.CharField(max_length=150)
     template_type = models.CharField(max_length=20, choices=TemplateType.choices, default=TemplateType.WEEKLY)
     shift = models.ForeignKey(Shift, on_delete=models.PROTECT, related_name='templates')
@@ -367,7 +445,10 @@ class ScheduleTemplate(models.Model):
         return f'{self.name} ({self.get_template_type_display()})'
 
 
-class Holiday(models.Model):
+class Holiday(OrganizationOwned):
+    organization_from = ('department', 'office_location')
+
+    company = company_field('holidays')
     name = models.CharField(max_length=160)
     date = models.DateField(db_index=True)
     department = models.ForeignKey('organizations.Department', on_delete=models.CASCADE, null=True, blank=True)
@@ -376,7 +457,7 @@ class Holiday(models.Model):
 
     class Meta:
         ordering = ['date', 'name']
-        unique_together = [('name', 'date', 'department', 'office_location')]
+        unique_together = [('company', 'name', 'date', 'department', 'office_location')]
         verbose_name = 'Holiday'
         verbose_name_plural = 'Holidays'
 
@@ -485,7 +566,7 @@ class AttendanceLog(models.Model):
         SELF_SERVICE = 'SELF_SERVICE', 'Self Service'
 
     employee = models.ForeignKey(Employee, on_delete=models.PROTECT)
-    timestamp = models.DateTimeField(auto_now_add=True)
+    timestamp = models.DateTimeField(default=timezone.now, help_text='When the finger was read.')
 
     event_type = models.CharField(
         max_length=20, choices=EventType.choices, default=EventType.CHECK_IN, db_index=True
@@ -530,6 +611,7 @@ class BiometricScanEvent(models.Model):
         CHECK_OUT = 'CHECK_OUT', 'Check Out'
         DUPLICATE = 'DUPLICATE', 'Duplicate / Cooldown'
         UNKNOWN = 'UNKNOWN', 'Unknown Fingerprint'
+        REFUSED = 'REFUSED', 'Refused'
         ERROR = 'ERROR', 'Error'
 
     employee = models.ForeignKey(
@@ -541,7 +623,24 @@ class BiometricScanEvent(models.Model):
         related_name='biometric_scan_events',
     )
     fingerprint_id = models.PositiveIntegerField()
-    timestamp = models.DateTimeField(db_index=True)
+    timestamp = models.DateTimeField(db_index=True, help_text='When the finger was read.')
+    received_at = models.DateTimeField(
+        null=True, blank=True, db_index=True,
+        help_text='When the server got the scan. Empty means not recorded: the scan is from before this was kept.',
+    )
+    event_id = models.CharField(
+        max_length=100, null=True, blank=True,
+        help_text='Name that the reader gave this scan. A second one with the same name is a repeated send.',
+    )
+    sequence_number = models.PositiveBigIntegerField(
+        null=True, blank=True, help_text='Running number of the scan on the reader. A gap means a scan is missing.',
+    )
+    clock_reliable = models.BooleanField(
+        null=True, blank=True, help_text='Whether the reader trusted its own clock. Empty: it did not say.',
+    )
+    reason = models.CharField(
+        max_length=40, blank=True, db_default='', help_text='Why the scan was not accepted, as a fixed code.',
+    )
     event_type = models.CharField(max_length=20, choices=EventType.choices, default=EventType.UNKNOWN, db_index=True)
     processed = models.BooleanField(default=False, db_index=True)
     attendance_log = models.ForeignKey(
@@ -559,6 +658,12 @@ class BiometricScanEvent(models.Model):
             models.Index(fields=['employee', 'timestamp']),
             models.Index(fields=['device', 'timestamp']),
             models.Index(fields=['processed', 'created_at']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['device', 'event_id'], name='one_scan_per_device_and_event',
+                condition=models.Q(device__isnull=False, event_id__isnull=False),
+            ),
         ]
         verbose_name = 'Biometric Scan Event'
         verbose_name_plural = 'Biometric Scan Events'
@@ -862,7 +967,7 @@ class BiometricDevice(models.Model):
         OTHER = 'OTHER', 'Other'
 
     organization = models.ForeignKey(
-        'organizations.Company', on_delete=models.CASCADE,
+        'organizations.Company', on_delete=models.PROTECT,
         null=True, blank=True, related_name='devices',
         help_text='Organization this device belongs to.',
     )
@@ -883,6 +988,10 @@ class BiometricDevice(models.Model):
     firmware_version = models.CharField(max_length=80, blank=True)
     client_version = models.CharField(max_length=80, blank=True)
     template_count = models.PositiveIntegerField(default=0)
+    template_capacity = models.PositiveIntegerField(
+        default=127, db_default=127, validators=[MinValueValidator(1)],
+        help_text='How many fingers the sensor can keep. The slots are numbered from 1 up to this number.',
+    )
     last_seen_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True)
     health_check_interval = models.PositiveIntegerField(default=60)
@@ -892,7 +1001,10 @@ class BiometricDevice(models.Model):
     pairing_code = models.CharField(max_length=20, blank=True, db_index=True)
     pairing_code_expires_at = models.DateTimeField(null=True, blank=True)
     pairing_code_used = models.BooleanField(default=False)
-    api_key = models.CharField(max_length=255, blank=True, unique=True, null=True)
+    # Keys are kept in device_manager.DeviceCredential, as a hash. A key that is
+    # still here is from before that. It stays so that the previous version of the
+    # code can be put back, until ``manage.py forget_plain_device_keys``.
+    api_key = models.CharField(max_length=255, blank=True, unique=True, null=True, editable=False)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1035,11 +1147,16 @@ class AuditLog(models.Model):
         OVERRIDE = 'OVERRIDE', 'Override'
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    company = models.ForeignKey(
+        'organizations.Company', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='audit_logs', verbose_name='organization',
+    )
     action = models.CharField(max_length=20, choices=ActionType.choices, db_index=True)
     model_name = models.CharField(max_length=100, db_index=True)
     object_id = models.CharField(max_length=50, blank=True)
     object_repr = models.CharField(max_length=255, blank=True)
     field_changes = models.JSONField(default=dict, blank=True)
+    reason = models.TextField(blank=True, db_default='')
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.TextField(blank=True)
     timestamp = models.DateTimeField(auto_now_add=True, db_index=True)

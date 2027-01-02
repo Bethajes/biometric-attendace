@@ -116,6 +116,23 @@ const safeOpenPort = async (selectedPort, baudRate = BAUD_RATE) => {
 
 const WebSerialContext = createContext(null);
 
+/**
+ * Tell the server that the reader has stored a finger. Until it knows, the
+ * finger names nobody, so a failed attempt is repeated. Doing it twice is safe.
+ */
+async function confirmEnrollment(deviceId, fingerprintId) {
+  for (const wait of [1000, 3000, 9000, 0]) {
+    try {
+      await completeWebSerialEnrollment(deviceId, fingerprintId);
+      return;
+    } catch (error) {
+      // An answer from 400 to 499 is final.
+      if ((error.status >= 400 && error.status < 500) || !wait) return;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+}
+
 function parseLine(line) {
   const parts = line.split(':');
   const type = parts[0];
@@ -305,7 +322,7 @@ export function WebSerialProvider({ children }) {
           break;
         }
         case 'ENROLL_SUCCESS':
-          completeWebSerialEnrollment(id, event.fingerprintId).catch(() => {});
+          confirmEnrollment(id, event.fingerprintId);
           break;
         case 'ENROLL_FAIL':
           failWebSerialEnrollment(id, event.message).catch(() => {});

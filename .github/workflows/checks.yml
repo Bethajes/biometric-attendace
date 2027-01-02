@@ -1,0 +1,134 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Only for the throw-away databases of these checks.
+  SECRET_KEY: only-for-the-automatic-checks-0123456789-abcdefghij
+  DJANGO_SETTINGS_MODULE: config.settings.development
+
+jobs:
+  tests:
+    name: Tests on ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: SQLite
+            url: ''
+          - database: PostgreSQL
+            url: postgres://postgres:checks@127.0.0.1:5432/postgres?sslmode=disable
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: checks
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r ../requirements.txt tblib
+      - name: No migration is missing
+        run: python manage.py makemigrations --check --dry-run
+      - name: Tests
+        run: |
+          if [ -n "$URL" ]; then export TEST_DATABASE_URL="$URL"; fi
+          python manage.py test --noinput --parallel auto
+        env:
+          URL: ${{ matrix.url }}
+
+  upgrade:
+    name: Upgrade from an older version, ${{ matrix.organizations }} organization(s), ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        organizations: [1, 2]
+        database: [SQLite, PostgreSQL]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: checks
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      # An older version of main, from before organizations existed.
+      - uses: actions/checkout@v4
+        with:
+          ref: 924449c6a8c1b7deae88f920ea224b9d5419cbab
+          path: older
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Let PostgreSQL encrypt, because the older version insists on it
+        if: matrix.database == 'PostgreSQL'
+        run: |
+          openssl req -new -x509 -days 2 -nodes -subj /CN=checks -keyout server.key -out server.crt
+          chmod 600 server.key
+          for file in server.key server.crt; do
+            docker cp "$file" "$DATABASE:/var/lib/postgresql/data/$file"
+            docker exec "$DATABASE" chown postgres:postgres "/var/lib/postgresql/data/$file"
+          done
+          docker exec -u postgres "$DATABASE" psql -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
+        env:
+          DATABASE: ${{ job.services.postgres.id }}
+      - run: scripts/upgrade-check/check.sh older ${{ matrix.organizations }}
+        env:
+          DATABASE_URL: >-
+            ${{ matrix.database == 'SQLite' && 'sqlite:////tmp/upgrade.sqlite3'
+            || 'postgres://postgres:checks@127.0.0.1:5432/postgres' }}
+
+  web:
+    name: Web app build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  protocol:
+    name: Device protocol examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install jsonschema
+      - run: python scripts/check-device-protocol.py
