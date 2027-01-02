@@ -1,6 +1,6 @@
 # Architecture
 
-How the application works at commit `924449c`, checked by running it on 1 January 2027. Planned changes are in [implementation-plan.md](implementation-plan.md).
+How the application works since the urgent fixes (pull request 2), checked by running it on 1 January 2027. Planned changes are in [implementation-plan.md](implementation-plan.md).
 
 ## Parts
 
@@ -20,7 +20,7 @@ flowchart LR
 | Part | Folder | Notes |
 | --- | --- | --- |
 | Backend | `backend/` | Django 6, Django REST framework, Channels. One process serves the API, the admin and the built web app. |
-| Web app | `frontend/` | React 18 and Vite. The build is committed in `frontend/dist` and served by `api/spa.py`. |
+| Web app | `frontend/` | React 18 and Vite. The build is committed in `frontend/dist`. On the live server, the deploy script makes a new one in `frontend/dist-live`. `api/spa.py` serves it. |
 | Device Client | `device_client/` | Python program for a PC that has the reader plugged in. |
 | Firmware | `firmware/biometric_reader/` | Arduino sketch. |
 
@@ -32,7 +32,8 @@ flowchart LR
 | `attendance` | 26 | Employees, shifts, schedules, holidays, leave, scans, daily results, devices, notifications, audit log. Also the attendance engine. |
 | `payroll` | 18 | Salary profiles, tax and overtime rules, pay periods, payslips, approvals and their audit trail. |
 | `device_manager` | 0 | Device endpoints, the serial service and the listener command. Its tables are in `attendance`. |
-| `api` | 0 | The JSON API used by the web app. |
+| `api` | 0 | The JSON API used by the web app, and the access rules for every address. |
+| `accounts` | 1 | Failed sign-ins, and the limit on repeated attempts. |
 | `employees` | | Empty folder, not installed. Employees are in `attendance`. |
 
 ## From finger to attendance result
@@ -51,11 +52,11 @@ Only scans from the web app are also stored as raw events in `BiometricScanEvent
 
 ## Access
 
-Users sign in with a Django session. `api/permissions.py::resolve_role` gives each user one role: staff and superusers are administrators, groups whose name starts with "HR" or "Human Resource" are HR, and "Payroll" or "Finance" are payroll. Everyone else is an employee. There is no link between a user account and an employee record.
+Users sign in with a Django session. `api/permissions.py::resolve_role` gives each user one role: staff and superusers are administrators, groups whose name starts with "HR" or "Human Resource" are HR, and "Payroll" or "Finance" are payroll. Everyone else is an employee. There is no link between a user account and an employee record, so an employee account sees no records yet.
 
 Devices send a key in the `Authorization` header.
 
-The checks on each address are revised in the [urgent fixes](implementation-plan.md#urgent-fixes).
+Every page, API address and live feed names the roles or the device that may use it. A REST view that names nobody is closed to everybody. [access-control.md](access-control.md) explains the roles, the limits at sign-in and the records that cannot be deleted.
 
 ## Pages
 

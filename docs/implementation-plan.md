@@ -113,7 +113,7 @@ New and changed endpoints live under `/api/v1/`. The current `/api/...` addresse
 
 | Group | Today | Decision |
 | --- | --- | --- |
-| `/api/auth/` | csrf, login, logout, me | Keep. Add attempt limits and password change. |
+| `/api/auth/` | csrf, login, logout, me | Keep. Attempt limits are in place. Add password change. |
 | `/api/employees/`, `/api/departments/` | List, detail, work and pay | Keep. Limit every query to the caller's organization. Delete becomes "end employment". |
 | `/api/attendance/` | `scan/`, `records/`, `scan-events/`, and an older scan address at the root | Keep all four addresses. Each one hands the scan to the single ingestion service. Add `corrections/`. |
 | `/api/shifts/`, `/api/schedules/`, `/api/work-schedules/` | Shift, dated assignment, weekly pattern | Keep the first two. `work-schedules` becomes the template editor. Add the calendar, overrides and bulk assignment. |
@@ -158,13 +158,13 @@ New and changed endpoints live under `/api/v1/`. The current `/api/...` addresse
 
 ## How existing records stay safe
 
-1. **Find the live database before any deploy.** If `DATABASE_URL` is not set, production quietly uses the SQLite file `backend/db.sqlite3` inside the repository folder. That file is tracked by git, so removing it from git could delete live data on the next pull. Leave it alone until this is known.
+1. **Find the live database before any deploy.** If `DATABASE_URL` is not set, production uses the SQLite file `backend/db.sqlite3` inside the repository folder. That file is tracked by git, so removing it from git could delete live data on the next pull. Leave it alone until this is known.
 2. **Back up, restore the backup somewhere else, and upgrade that copy first.** Compare row counts per table, and worked minutes per employee and month, before and after. Only then upgrade the live database.
 3. **Change tables in four separate steps:** add the new column as optional, fill it, check it, and only then make it required. Each step is its own release. A column is dropped no earlier than the release after the last code that reads it.
 4. **Never guess.** If a fill step cannot tell which organization a row belongs to, it stops and lists the row ids for a person to decide. This will happen: in an older copy of the data there are two companies, and the one registered device belongs to neither.
 5. **Never edit an applied migration.** On 30 July 2026 the first `attendance` migration was rewritten. Databases created before that date cannot be upgraded with `migrate`; two such copies were tried and both stop with `duplicate column name: department_id`. Newer copies upgrade cleanly. Run `showmigrations` on the live database early in the urgent fixes.
 6. **Raw scans are never changed or deleted.** Corrections are separate rows. Calculated results can always be rebuilt from scans.
-7. **Leaving is not deleting.** Links from attendance, leave and payroll to an employee change from cascade to protect. Django enforces this itself, so no table is rebuilt.
+7. **Leaving is not deleting.** Links from attendance, leave and payroll to an employee are protected since pull request 2. Django enforces this itself, so no table was rebuilt. Link new tables in the same way.
 
 | Change | How old rows are converted | Check |
 | --- | --- | --- |
@@ -181,6 +181,14 @@ What was tested for this plan: a fresh install on SQLite and on PostgreSQL 16, t
 ## Urgent fixes
 
 **Goal:** the current application is safe to leave running while the rest is built.
+
+**Status on 2 January 2027:** done in [pull request 2](https://github.com/Bethajes/biometric-attendace/pull/2), except three points that need facts about the live server:
+
+- Refuse to start without `DATABASE_URL`. Production only warns now.
+- Remove the committed virtual environment.
+- Rehearse a deploy on a copy of the live database. [The cPanel guide](cpanel-deployment.md#try-the-first-update-on-a-copy) has the steps. Until now it was rehearsed with made-up records on a simulated server.
+
+The list below describes the state before that pull request.
 
 - **Access control.** Every address requires a signed-in user with the right role, or a device with its own credential. Reading is checked as well as writing. Access is denied by default in the REST framework settings.
 - **Sign-in.** Limit repeated attempts, and add password rules.

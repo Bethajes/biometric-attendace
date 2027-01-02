@@ -30,7 +30,7 @@ WebSerial is the hardware transport. No payroll/attendance logic is duplicated a
 | `POST /api/salaries/compute/` | Stateless derived-values preview while HR types (no persistence). Same `compute_salary` function as production writes. |
 | `GET /api/payroll/employees/{id}/preview/?period={pk}` | Per-employee payroll preview mapped into the structured JSON contract (employee/period/attendance/earnings/gross/deductions/net). Calls `PayrollEngine.preview_employee` — no second engine. |
 | `POST /api/testing/simulate-scan/` | Dev/admin-only. Creates an `AttendanceLog` at an explicit timestamp then runs the **production** `AttendanceEngine`. Returns DB-read-back verification. |
-| `POST /api/testing/reset-day/` | Dev/admin-only. Removes **every** attendance log, record and summary of one employee and day, including real scans. Do not use it on real data. |
+| `POST /api/testing/reset-day/` | Dev/admin-only. Removes the simulated scans of one employee and day, and works the day out again. Real scans stay. |
 
 Also:
 - `GET /api/employees/{id}/` now embeds a `today` block (status, check-in/out, worked vs
@@ -55,14 +55,13 @@ WebSerial is untouched; the Overview tab only *reads* connection state from `use
 
 Implemented and verified:
 
-- All endpoints above registered in `backend/api/urls.py`; HR gating via
-  `require_hr`, simulations gated to `resolve_role == 'admin'`.
+- All endpoints above registered in `backend/api/urls.py`; the roles of each one
+  are named with `allow(...)` from `backend/api/permissions.py`, and simulations are for administrators.
 - Schedule history rule: a change effective **today** reassigns the current
   schedule in place; changes to an older schedule close it with
   `effective_end = yesterday` and create a new one. Identical shifts are reused.
 - Simulated artefacts are tagged `payload.simulated = true` on the
-  `BiometricScanEvent`. `/api/testing/reset-day/` checks that tag only for the raw events,
-  not for the attendance logs.
+  `BiometricScanEvent`. `/api/testing/reset-day/` removes only scans that carry that tag.
 - Tests: 113 Django tests pass (`venv/bin/python manage.py test
   --settings=config.settings.development`), including scenario coverage for
   on-time day, late arrival, early leave, overtime, reset-to-absence,

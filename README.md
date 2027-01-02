@@ -21,11 +21,12 @@ Setup steps and the test command are in [docs/deployment.md](docs/deployment.md#
 | [Database](docs/database.md) | Tables, migrations and what to know before changing them |
 | [Devices](docs/device-architecture.md) | The fingerprint reader, its messages and what works |
 | [Deployment](docs/deployment.md) | Local setup, Docker and environment variables |
-| [cPanel deployment](docs/cpanel-deployment.md) | The current live setup |
+| [cPanel deployment](docs/cpanel-deployment.md) | The live site: setup, updates, backups and what to do when something is wrong |
+| [Who may open what](docs/access-control.md) | Roles, sign-in, readers, and the records that cannot be deleted |
 | [Work and pay](docs/work-pay-architecture.md) | Salary and schedule setup for an employee |
 
 ## Web App
 - Legacy Django pages redirect to the React SPA at `/app/` (login: `/app/login/`).
 - REST API lives under `/api/` (session + CSRF auth).
-- Roles are resolved from groups: names starting with `HR`/`Human Resource` → HR, `Payroll`/`Finance` → payroll; staff/superusers are admins. Everyone else is a plain employee.
+- Roles are resolved from groups: names starting with `HR`/`Human Resource` → HR, `Payroll`/`Finance` → payroll; staff/superusers are admins. Everyone else is a plain employee, and sees no records until accounts are linked to employees.
 - Payroll periods flow OPEN → CALCULATING → PENDING_APPROVAL → APPROVED → LOCKED → PAID; mutations require HR/payroll/admin roles.
