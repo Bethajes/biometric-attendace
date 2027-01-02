@@ -52,8 +52,9 @@ class DeployScriptTests(SimpleTestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = self.home / 'app'
         self.live_database = self.repo / 'backend' / 'db.sqlite3'
+        # The script takes the newest Node that it finds, so the stand-in is newer than a real one.
         for name, body in (('virtualenv/app/backend/3.12/bin/python', PYTHON), ('bin/npm', NPM),
-                           ('bin/node', '#!/bin/bash\necho 22\n'), ('bin/curl', CURL)):
+                           ('bin/node', '#!/bin/bash\necho 999\n'), ('bin/curl', CURL)):
             self.write(self.home / name, body).chmod(0o755)
         self.write(self.home / '.smartattend_env', 'SECRET_KEY=x\nDATABASE_URL=sqlite:///db.sqlite3\n')
         self.write(self.repo / 'scripts' / 'cpanel-deploy.sh', SCRIPT.read_text())

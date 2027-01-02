@@ -86,11 +86,23 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt
+      - name: Let PostgreSQL encrypt, because the older version insists on it
+        if: matrix.database == 'PostgreSQL'
+        run: |
+          openssl req -new -x509 -days 2 -nodes -subj /CN=checks -keyout server.key -out server.crt
+          chmod 600 server.key
+          for file in server.key server.crt; do
+            docker cp "$file" "$DATABASE:/var/lib/postgresql/data/$file"
+            docker exec "$DATABASE" chown postgres:postgres "/var/lib/postgresql/data/$file"
+          done
+          docker exec -u postgres "$DATABASE" psql -c 'ALTER SYSTEM SET ssl = on' -c 'SELECT pg_reload_conf()'
+        env:
+          DATABASE: ${{ job.services.postgres.id }}
       - run: scripts/upgrade-check/check.sh older ${{ matrix.organizations }}
         env:
           DATABASE_URL: >-
             ${{ matrix.database == 'SQLite' && 'sqlite:////tmp/upgrade.sqlite3'
-            || 'postgres://postgres:checks@127.0.0.1:5432/postgres?sslmode=disable' }}
+            || 'postgres://postgres:checks@127.0.0.1:5432/postgres' }}
 
   web:
     name: Web app build
