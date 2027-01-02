@@ -15,7 +15,7 @@ The server needs Python 3.12 or newer, and an operating system from 2018 or late
 
 ## 1. Set up once
 
-1. **Git Version Control**: clone the GitHub repository, for example into `~/repositories/biometric-attendace`.
+1. **Git Version Control**: clone the GitHub repository, for example into `~/repositories/biometric-attendace`. A private one needs [a key](#when-the-repository-is-private) first.
 2. **Setup Python App**: create an application.
    - Python version: **3.12**
    - Application root: `repositories/biometric-attendace/backend`
@@ -87,6 +87,26 @@ It went well when each change ends with `OK`, and the numbers are right. Remove 
 ```bash
 cd && rm -f ~/rehearsal.sqlite3 && git -C ~/repositories/biometric-attendace worktree remove --force ~/rehearsal
 ```
+
+### When the repository is private
+
+GitHub then asks the server for a key. Make one that can only read this repository. In **Terminal**:
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/smartattend
+printf 'Host github.com\n    IdentityFile ~/.ssh/smartattend\n' >> ~/.ssh/config && chmod 600 ~/.ssh/config
+cat ~/.ssh/smartattend.pub
+```
+
+On GitHub, open the repository, then **Settings**, **Deploy keys**, **Add deploy key**. Paste the line that the last command shows, and leave **Allow write access** off. Then connect once, and compare the fingerprint with [the list of GitHub](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) before you answer `yes`:
+
+```bash
+ssh -T git@github.com
+git -C ~/repositories/biometric-attendace remote set-url origin git@github.com:Bethajes/biometric-attendace.git
+git -C ~/repositories/biometric-attendace fetch origin && echo "The server can read the repository"
+```
+
+To clone it for the first time, use the address `git@github.com:Bethajes/biometric-attendace.git`. [How cPanel describes it](https://docs.cpanel.net/knowledge-base/web-services/guide-to-git-set-up-access-to-private-repositories/)
 
 ### Settings
 
@@ -172,6 +192,7 @@ Scans made after the backup are only in the old database. Keep it.
 | `No backup was made. pg_dump was not found`, or `server version mismatch` | Set `PG_DUMP` to a `pg_dump` at least as new as the database. Or make a backup with the tools of your provider, and run `BACKUP_DONE=yes bash scripts/cpanel-deploy.sh` once |
 | `duplicate column name: department_id` | The database was made before 30 July 2026, when the first migration was rewritten. `migrate` cannot upgrade it. Do not try to force it: the records must be copied to a new database |
 | `Could not find a version that satisfies the requirement Pillow` | The operating system of the server is too old, see the top of this page |
+| **Update from Remote** says `could not read Username` or `Repository not found` | The repository is private, and the server has no key. See [When the repository is private](#when-the-repository-is-private) |
 | **Update from Remote** says that local changes would be overwritten | An older deploy script built the web app inside the repository. In **Terminal**, in the folder of the repository: `git checkout -- frontend/dist` |
 | cPanel does not offer **Deploy HEAD Commit** | Git sees changed files in the folder. `git status` shows them. Never throw away a changed `backend/db.sqlite3`: it can hold the records of the site. See [Which database does the site use today?](#which-database-does-the-site-use-today) |
 | `backend/db.sqlite3 was changed on this server` | The same: first find out which database the site uses |

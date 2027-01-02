@@ -456,10 +456,25 @@ class BiometricDeviceAdmin(admin.ModelAdmin):
         ('Location', {'fields': ('office_location', 'building_name', 'floor_number', 'assigned_branch')}),
         ('Status', {'fields': ('mode', 'status', 'firmware_version', 'client_version', 'template_count', 'last_seen_at', 'last_error')}),
         ('Pairing', {'fields': ('pairing_code', 'pairing_code_expires_at', 'pairing_code_used'), 'classes': ('collapse',)}),
-        ('Authentication', {'fields': ('api_key',), 'classes': ('collapse',)}),
+        ('Authentication', {
+            'fields': ('api_key',),
+            'description': 'The key that a PC program or a script sends. Make one with an action of the list of readers.',
+            'classes': ('collapse',),
+        }),
         ('Health', {'fields': ('health_check_interval', 'last_health_check')}),
         ('Metadata', {'fields': ('created_at', 'updated_at'), 'classes': ('collapse',)}),
     )
+    actions = ('make_new_key',)
+
+    # Only when asked for, and not for every new reader: one that has a key is
+    # taken for a reader on a PC, and no longer for one at the server itself.
+    @admin.action(description='Make a new key for a PC program or script (an old key stops working)', permissions=['change'])
+    def make_new_key(self, request, queryset):
+        for device in queryset:
+            device.api_key = BiometricDevice.generate_api_key()
+            device.save(update_fields=['api_key', 'updated_at'])
+            self.log_change(request, device, 'Made a new key.')
+        self.message_user(request, 'Open the reader and copy its new key under "Authentication".', messages.SUCCESS)
 
 
 @admin.register(DeviceCommand)

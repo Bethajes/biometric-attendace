@@ -1,5 +1,7 @@
 # SmartAttend Architecture Audit
 
+> Written on 21 August 2026 and kept for history. For the current state, read [architecture.md](architecture.md) and [implementation-plan.md](implementation-plan.md).
+
 Date: 2026-08-21
 
 ## Existing Architecture
