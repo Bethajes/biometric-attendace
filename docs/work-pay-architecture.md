@@ -13,8 +13,9 @@ WebSerial is the hardware transport. No payroll/attendance logic is duplicated a
 - **Attendance pipeline**: browser WebSerial → `WebSerialContext` →
   `POST /api/attendance/scan/` → `AttendanceEngine.calculate_employee_day()` →
   `AttendanceRecord` (+ `AttendanceLog`, `BiometricScanEvent` audit trail).
-- **Worked hours**: `attendance.services.time_tracking.TimeTrackingEngine`,
-  `payroll.services.time_tracking.TimeTrackingEngine.summarize_period`.
+- **Worked hours**: `payroll.services.time_tracking.TimeTrackingEngine.summarize_period`.
+  The class of the same name in `attendance/services/time_tracking_engine.py` is not used here
+  and stops with an error on any scheduled day.
 - **Payroll**: `PayrollEngine.calculate_employee / preview_employee` (basic salary,
   attendance adjustment, overtime buckets via `OvertimeRuleSet`, attendance deductions via
   `AttendanceDeductionPolicy`, allowances/bonuses/deductions) + `TaxEngine`
@@ -29,7 +30,7 @@ WebSerial is the hardware transport. No payroll/attendance logic is duplicated a
 | `POST /api/salaries/compute/` | Stateless derived-values preview while HR types (no persistence). Same `compute_salary` function as production writes. |
 | `GET /api/payroll/employees/{id}/preview/?period={pk}` | Per-employee payroll preview mapped into the structured JSON contract (employee/period/attendance/earnings/gross/deductions/net). Calls `PayrollEngine.preview_employee` — no second engine. |
 | `POST /api/testing/simulate-scan/` | Dev/admin-only. Creates an `AttendanceLog` at an explicit timestamp then runs the **production** `AttendanceEngine`. Returns DB-read-back verification. |
-| `POST /api/testing/reset-day/` | Dev/admin-only. Removes simulated logs/records/summaries for one employee/day. |
+| `POST /api/testing/reset-day/` | Dev/admin-only. Removes **every** attendance log, record and summary of one employee and day, including real scans. Do not use it on real data. |
 
 Also:
 - `GET /api/employees/{id}/` now embeds a `today` block (status, check-in/out, worked vs
@@ -60,7 +61,8 @@ Implemented and verified:
   schedule in place; changes to an older schedule close it with
   `effective_end = yesterday` and create a new one. Identical shifts are reused.
 - Simulated artefacts are tagged `payload.simulated = true` on the
-  `BiometricScanEvent` and removable via `/api/testing/reset-day/`.
+  `BiometricScanEvent`. `/api/testing/reset-day/` checks that tag only for the raw events,
+  not for the attendance logs.
 - Tests: 113 Django tests pass (`venv/bin/python manage.py test
   --settings=config.settings.development`), including scenario coverage for
   on-time day, late arrival, early leave, overtime, reset-to-absence,
