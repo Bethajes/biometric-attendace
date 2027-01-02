@@ -32,7 +32,7 @@ export default function ShiftsPage() {
   function load() {
     return Promise.all([listShifts(false), listSchedules()])
       .then(([shiftData, scheduleData]) => {
-        setShifts(shiftData.results);
+        setShifts(shiftData);
         setSchedules(scheduleData.results ?? []);
       })
       .catch((err) => toast.error(err.message || 'Failed to load shifts'));

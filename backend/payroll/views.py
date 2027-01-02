@@ -4,17 +4,17 @@ from datetime import date
 from decimal import Decimal
 
 from django.contrib import messages
-from django.contrib.auth.mixins import UserPassesTestMixin
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Count, Q, Sum
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect
-from django.urls import reverse, reverse_lazy
+from django.urls import reverse_lazy
 from django.utils import timezone
 from django.views import View
 from django.views.generic import CreateView, DetailView, TemplateView, UpdateView
 from django.views.generic.list import ListView
 
+from api.permissions import PAYROLL_TEAM, RoleRequiredMixin
 from attendance.models import Employee
 from attendance.views import EnterpriseContextMixin, EnterpriseListMixin
 from organizations.models import Department
@@ -49,28 +49,22 @@ from .services.preview_service import PayrollPreviewService
 class PayrollNavMixin(EnterpriseContextMixin):
     """Payroll pages reuse the shared enterprise navigation."""
 
-    pass
+    allowed_roles = PAYROLL_TEAM
 
 
-class PayrollPermissionMixin(UserPassesTestMixin):
-    """Restrict payroll screens to staff / users with payroll permissions."""
+class PayrollPermissionMixin(RoleRequiredMixin):
+    """Payroll screens: the payroll roles, or a user who was given the Django
+    permission for this screen."""
 
+    allowed_roles = PAYROLL_TEAM
     permission_required = None
 
-    def test_func(self):
-        user = self.request.user
-        if not user.is_authenticated:
-            return False
-        if user.is_superuser or user.is_staff:
+    def has_access(self, user):
+        if super().has_access(user):
             return True
         if self.permission_required:
             return user.has_perm(self.permission_required)
         return user.has_perm('payroll.view_payroll') or user.has_perm('payroll.view_payroll_sensitive')
-
-    def handle_no_permission(self):
-        if not self.request.user.is_authenticated:
-            return redirect(f"{reverse('login')}?next={self.request.path}")
-        raise PermissionDenied('You are not authorized to access payroll data.')
 
 
 class PayrollDashboardView(PayrollPermissionMixin, PayrollNavMixin, TemplateView):

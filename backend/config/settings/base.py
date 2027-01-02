@@ -7,9 +7,6 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
-import os
-from pathlib import Path
-
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 CSRF_TRUSTED_ORIGINS = [
@@ -21,6 +18,10 @@ CSRF_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SECURE = True
 
 load_dotenv()
+# On the cPanel server the settings can be in this file. The application and
+# the deploy script both read it here, so that they use the same database. A
+# variable that is already set, for example in "Setup Python App", wins.
+load_dotenv(os.path.expanduser('~/.smartattend_env'))
 
 def get_env_bool(name, default=False):
     value = os.getenv(name)
@@ -35,6 +36,23 @@ if not SECRET_KEY:
 DEBUG = get_env_bool('DEBUG', False)
 
 ALLOWED_HOSTS = ['biometric.agrigebeta.com', 'www.biometric.agrigebeta.com', 'localhost', '127.0.0.1']
+
+def postgres_encryption(url):
+    """How the connection to PostgreSQL is encrypted.
+
+    Comes from ?sslmode= in DATABASE_URL, or else from DATABASE_SSLMODE. Without
+    either, a connection without encryption is refused. A database on the same
+    server may not offer it: use ?sslmode=prefer there.
+    """
+    query = dict(urllib.parse.parse_qsl(url.query))
+    mode = query.get('sslmode') or os.getenv('DATABASE_SSLMODE') or 'require'
+    known = ('disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full')
+    if mode not in known:
+        raise ImproperlyConfigured(f'Unknown sslmode {mode!r}. Use one of: {", ".join(known)}.')
+    options = {'sslmode': mode}
+    if query.get('sslrootcert'):
+        options['sslrootcert'] = query['sslrootcert']
+    return options
 
 def parse_database_url(db_url):
     if not db_url:
@@ -59,9 +77,7 @@ def parse_database_url(db_url):
             'PASSWORD': urllib.parse.unquote(url.password) if url.password else '',
             'HOST': url.hostname or '',
             'PORT': str(url.port or 5432),
-            'OPTIONS': {
-                'sslmode': 'require',
-            },
+            'OPTIONS': postgres_encryption(url),
         }
     raise ImproperlyConfigured(f'Unsupported DATABASE_URL scheme: {url.scheme}')
 
@@ -86,6 +102,7 @@ INSTALLED_APPS = [
     'channels',
     'rest_framework',
     'corsheaders',
+    'accounts',
     'organizations',
     'attendance',
     'device_manager',
@@ -127,6 +144,25 @@ ASGI_APPLICATION = 'config.asgi.application'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+AUTHENTICATION_BACKENDS = [
+    # Refuses after repeated wrong passwords. It must stay first.
+    'accounts.backends.SignInLimitBackend',
+    'django.contrib.auth.backends.ModelBackend',
+]
+
+# How many proxies of our own stand between the visitor and Django. Each adds
+# one entry to X-Forwarded-For. 0 means that the header is not believed.
+TRUSTED_PROXY_COUNT = int(os.getenv('TRUSTED_PROXY_COUNT') or 0)
+
+# Checked whenever a password is set: in Django admin, and by the
+# createsuperuser and changepassword commands. Old passwords keep working.
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator', 'OPTIONS': {'min_length': 10}},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
 # The React SPA is the single login surface; Django auth redirects land there.
 LOGIN_URL = '/app/login/'
 LOGIN_REDIRECT_URL = '/app/'
@@ -145,6 +181,10 @@ CHANNEL_LAYERS = {
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'rest_framework.authentication.SessionAuthentication',
+    ],
+    # A view that does not say who may use it is closed to everybody.
+    'DEFAULT_PERMISSION_CLASSES': [
+        'api.permissions.DenyAll',
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,

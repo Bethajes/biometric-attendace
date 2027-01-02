@@ -14,3 +14,7 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings.production')
 # 4. Load WSGI application
 from django.core.wsgi import get_wsgi_application
 application = get_wsgi_application()
+
+# 5. Tell the deploy script which database the application uses
+from attendance.services.deployment import record_database_in_use
+record_database_in_use()

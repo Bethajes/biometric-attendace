@@ -1,4 +1,13 @@
+import warnings
+
 from .base import *
+
+if not os.getenv('DATABASE_URL'):
+    # To become an error, once it is known which database the live site uses.
+    warnings.warn(
+        'DATABASE_URL is not set, so the records are in backend/db.sqlite3, inside the code folder. '
+        'An update of the code can damage that file. Set DATABASE_URL: see docs/cpanel-deployment.md.'
+    )
 
 DEBUG = False
 CORS_ALLOW_ALL_ORIGINS = False
@@ -34,10 +43,12 @@ if not get_env_bool('USE_REDIS_CHANNEL_LAYER', False):
 
 # Passenger serves everything same-origin from one Django process:
 # /app/* (React build), /api, /admin, /static (whitenoise), /media.
-SPA_DIST_DIR = os.getenv(
-    'SPA_DIST_DIR',
-    str(BASE_DIR.parent / 'frontend' / 'dist'),
-)
+# The deploy script builds the web app into dist-live, which git ignores.
+# Without it, use the build that is in the repository.
+_web_app = BASE_DIR.parent / 'frontend' / 'dist-live'
+if not (_web_app / 'index.html').is_file():
+    _web_app = BASE_DIR.parent / 'frontend' / 'dist'
+SPA_DIST_DIR = os.getenv('SPA_DIST_DIR') or str(_web_app)
 
 # Compress static assets at collectstatic time (no manifest — avoids 500s
 # when a release lands before collectstatic completes).

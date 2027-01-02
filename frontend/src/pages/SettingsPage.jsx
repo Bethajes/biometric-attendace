@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getRoles, getSystemInfo } from '../api/system.js';
+import { hasRole, HR_TEAM, PAYROLL_TEAM } from '../access.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useWebSerial } from '../context/WebSerialContext.jsx';
 import { Card, EmptyState, StatCard } from '../components/common/ui.jsx';
@@ -8,7 +9,7 @@ const ROLE_LABEL = {
   admin: 'Administrator — full access',
   hr: 'HR Officer — workspace management',
   payroll: 'Payroll Officer — payroll management',
-  employee: 'Employee — read-only',
+  employee: 'No role yet — holiday calendar only',
 };
 
 export default function SettingsPage() {
@@ -31,8 +32,8 @@ export default function SettingsPage() {
 
   useEffect(() => {
     getRoles().then(setRoles).catch(() => setRoles(null));
-    getSystemInfo().then(setInfo).catch(() => setInfo(null));
-  }, []);
+    if (hasRole(user, PAYROLL_TEAM)) getSystemInfo().then(setInfo).catch(() => setInfo(null));
+  }, [user]);
 
   return (
     <div className="grid-2">
@@ -113,75 +114,79 @@ export default function SettingsPage() {
         <p className="kbd-hint section-gap">Theme preference is stored per browser.</p>
       </Card>
 
-      <Card title="System">
-        {!info ? (
-          <EmptyState title="Unavailable" message="Could not load system information." />
-        ) : (
-          <>
-            <div className="grid-stats" style={{ marginBottom: 14 }}>
-              <StatCard label="Employees" value={info.counts.employees} />
-              <StatCard label="Departments" value={info.counts.departments} />
-              <StatCard label="Devices" value={info.counts.devices} />
-              <StatCard label="Salary Profiles" value={info.counts.salary_profiles} />
-            </div>
+      {hasRole(user, PAYROLL_TEAM) && (
+        <Card title="System">
+          {!info ? (
+            <EmptyState title="Unavailable" message="Could not load system information." />
+          ) : (
+            <>
+              <div className="grid-stats" style={{ marginBottom: 14 }}>
+                <StatCard label="Employees" value={info.counts.employees} />
+                <StatCard label="Departments" value={info.counts.departments} />
+                <StatCard label="Devices" value={info.counts.devices} />
+                <StatCard label="Salary Profiles" value={info.counts.salary_profiles} />
+              </div>
+              <div className="form-grid">
+                <div>
+                  <p className="stat-label">Company</p>
+                  <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{info.company.name || '—'}</p>
+                </div>
+                <div>
+                  <p className="stat-label">Currency / Timezone</p>
+                  <p style={{ margin: '2px 0 0', fontWeight: 600 }}>
+                    {info.company.default_currency} · {info.company.default_timezone}
+                  </p>
+                </div>
+                <div>
+                  <p className="stat-label">Pending Approvals</p>
+                  <p style={{ margin: '2px 0 0', fontWeight: 600 }}>
+                    {info.pending_approvals.leave} leave · {info.pending_approvals.overtime} overtime
+                  </p>
+                </div>
+              </div>
+            </>
+          )}
+        </Card>
+      )}
+
+      {hasRole(user, HR_TEAM) && (
+        <Card title="Fingerprint Scanner" subtitle="Browser-side serial connection status.">
+          {!isSupported ? (
+            <EmptyState title="Web Serial unavailable" message="Use Chrome or Edge on desktop." />
+          ) : (
             <div className="form-grid">
               <div>
-                <p className="stat-label">Company</p>
-                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{info.company.name || '—'}</p>
+                <p className="stat-label">Connection</p>
+                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{isConnected ? 'Connected' : 'Offline'}</p>
               </div>
               <div>
-                <p className="stat-label">Currency / Timezone</p>
-                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>
-                  {info.company.default_currency} · {info.company.default_timezone}
-                </p>
+                <p className="stat-label">Port</p>
+                <p style={{ margin: '2px 0 0', fontWeight: 600 }} className="mono">{deviceInfo || '—'}</p>
               </div>
               <div>
-                <p className="stat-label">Pending Approvals</p>
-                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>
-                  {info.pending_approvals.leave} leave · {info.pending_approvals.overtime} overtime
-                </p>
+                <p className="stat-label">Linked Device ID</p>
+                <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{linkedDeviceId ?? '—'}</p>
               </div>
+              {deviceStatus && (
+                <>
+                  <div>
+                    <p className="stat-label">Sensor Mode</p>
+                    <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{deviceStatus.mode}</p>
+                  </div>
+                  <div>
+                    <p className="stat-label">Templates on Sensor</p>
+                    <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{deviceStatus.templateCount}</p>
+                  </div>
+                  <div>
+                    <p className="stat-label">Firmware</p>
+                    <p style={{ margin: '2px 0 0', fontWeight: 600 }} className="mono">{deviceStatus.firmware}</p>
+                  </div>
+                </>
+              )}
             </div>
-          </>
-        )}
-      </Card>
-
-      <Card title="Fingerprint Scanner" subtitle="Browser-side serial connection status.">
-        {!isSupported ? (
-          <EmptyState title="Web Serial unavailable" message="Use Chrome or Edge on desktop." />
-        ) : (
-          <div className="form-grid">
-            <div>
-              <p className="stat-label">Connection</p>
-              <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{isConnected ? 'Connected' : 'Offline'}</p>
-            </div>
-            <div>
-              <p className="stat-label">Port</p>
-              <p style={{ margin: '2px 0 0', fontWeight: 600 }} className="mono">{deviceInfo || '—'}</p>
-            </div>
-            <div>
-              <p className="stat-label">Linked Device ID</p>
-              <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{linkedDeviceId ?? '—'}</p>
-            </div>
-            {deviceStatus && (
-              <>
-                <div>
-                  <p className="stat-label">Sensor Mode</p>
-                  <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{deviceStatus.mode}</p>
-                </div>
-                <div>
-                  <p className="stat-label">Templates on Sensor</p>
-                  <p style={{ margin: '2px 0 0', fontWeight: 600 }}>{deviceStatus.templateCount}</p>
-                </div>
-                <div>
-                  <p className="stat-label">Firmware</p>
-                  <p style={{ margin: '2px 0 0', fontWeight: 600 }} className="mono">{deviceStatus.firmware}</p>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-      </Card>
+          )}
+        </Card>
+      )}
     </div>
   );
 }

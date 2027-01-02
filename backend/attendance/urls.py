@@ -59,7 +59,6 @@ urlpatterns = [
     path('overtime/', _redirect('/overtime'), name='overtime_list'),
     path('overtime/add/', _redirect('/overtime'), name='overtime_add'),
     path('overtime/<int:pk>/edit/', _redirect('/overtime'), name='overtime_edit'),
-    path('api/overtime/<int:pk>/approve/', views.overtime_approve_api, name='overtime_approve'),
 
     path('reports/', _redirect('/reports'), name='reports'),
     path('notifications/', _redirect('/notifications'), name='notification_list'),
@@ -67,7 +66,7 @@ urlpatterns = [
     path('settings/', _redirect('/settings'), name='system_settings'),
 
     path('login/', _redirect('/login/'), name='login'),
-    path('logout/', _redirect('/login/'), name='logout'),
+    path('logout/', views.SmartLogoutView.as_view(), name='logout'),
 
     # ── Not yet in the SPA — still served by Django ────────────────────
     path('remote/', views.RemoteWorkLogListView.as_view(), name='remote_list'),

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { hasRole, HR_TEAM } from '../access.js';
 import { getEmployee } from '../api/employees.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { EmptyState, Spinner } from '../components/common/ui.jsx';
 import StatusBadge from '../components/common/StatusBadge.jsx';
 import OverviewTab from '../components/employee/OverviewTab.jsx';
@@ -18,6 +20,7 @@ const TABS = [
 export default function EmployeeDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [employee, setEmployee] = useState(null);
   const [error, setError] = useState(null);
   const [tab, setTab] = useState('overview');
@@ -61,7 +64,7 @@ export default function EmployeeDetailPage() {
             ? <span className="badge success">Fingerprint #{employee.fingerprint_id}</span>
             : <span className="badge muted">Not enrolled</span>}
         </div>
-        {!employee.fingerprint_enrolled && (
+        {!employee.fingerprint_enrolled && hasRole(user, HR_TEAM) && (
           <Link to="/app/enrollment" className="btn btn-accent btn-sm">Enroll Fingerprint</Link>
         )}
       </div>

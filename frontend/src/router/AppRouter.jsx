@@ -1,5 +1,7 @@
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { hasRole, HR_TEAM, PAYROLL_TEAM } from '../access.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import NoAccess from '../components/common/NoAccess.jsx';
 import AppLayout from '../components/layout/AppLayout.jsx';
 import LoginPage from '../pages/LoginPage.jsx';
 import DashboardPage from '../pages/DashboardPage.jsx';
@@ -38,6 +40,11 @@ function ProtectedRoute({ children }) {
   return children;
 }
 
+function RequireRole({ roles }) {
+  const { user } = useAuth();
+  return hasRole(user, roles) ? <Outlet /> : <NoAccess />;
+}
+
 export default function AppRouter() {
   return (
     <Routes>
@@ -52,24 +59,28 @@ export default function AppRouter() {
           </ProtectedRoute>
         }
       >
-        <Route index element={<DashboardPage />} />
-        <Route path="attendance" element={<AttendancePage />} />
-        <Route path="employees" element={<EmployeesPage />} />
-        <Route path="employees/:id" element={<EmployeeDetailPage />} />
-        <Route path="departments" element={<DepartmentsPage />} />
-        <Route path="schedules" element={<SchedulesPage />} />
-        <Route path="work-schedules" element={<WorkSchedulesPage />} />
-        <Route path="shifts" element={<ShiftsPage />} />
-        <Route path="devices" element={<DevicesPage />} />
-        <Route path="enrollment" element={<EnrollmentPage />} />
-        <Route path="payroll" element={<PayrollPage />} />
-        <Route path="salaries" element={<SalaryProfilesPage />} />
-        <Route path="leave" element={<LeavePage />} />
-        <Route path="overtime" element={<OvertimePage />} />
         <Route path="holidays" element={<HolidaysPage />} />
-        <Route path="notifications" element={<NotificationsPage />} />
-        <Route path="reports" element={<ReportsPage />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route element={<RequireRole roles={PAYROLL_TEAM} />}>
+          <Route index element={<DashboardPage />} />
+          <Route path="attendance" element={<AttendancePage />} />
+          <Route path="employees" element={<EmployeesPage />} />
+          <Route path="employees/:id" element={<EmployeeDetailPage />} />
+          <Route path="departments" element={<DepartmentsPage />} />
+          <Route path="schedules" element={<SchedulesPage />} />
+          <Route path="work-schedules" element={<WorkSchedulesPage />} />
+          <Route path="shifts" element={<ShiftsPage />} />
+          <Route path="payroll" element={<PayrollPage />} />
+          <Route path="salaries" element={<SalaryProfilesPage />} />
+          <Route path="leave" element={<LeavePage />} />
+          <Route path="overtime" element={<OvertimePage />} />
+          <Route path="notifications" element={<NotificationsPage />} />
+          <Route path="reports" element={<ReportsPage />} />
+        </Route>
+        <Route element={<RequireRole roles={HR_TEAM} />}>
+          <Route path="devices" element={<DevicesPage />} />
+          <Route path="enrollment" element={<EnrollmentPage />} />
+        </Route>
       </Route>
       <Route path="*" element={<Navigate to="/app" replace />} />
     </Routes>

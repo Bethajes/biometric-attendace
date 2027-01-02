@@ -38,6 +38,11 @@ from payroll.models import (
 )
 
 
+class SignInSerializer(serializers.Serializer):
+    username = serializers.CharField(max_length=150)
+    password = serializers.CharField(max_length=4096, trim_whitespace=False)
+
+
 class DepartmentSerializer(serializers.ModelSerializer):
     employee_count = serializers.IntegerField(read_only=True, default=0)
     company_name = serializers.CharField(source='company.name', read_only=True, default='')

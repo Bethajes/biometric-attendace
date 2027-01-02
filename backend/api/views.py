@@ -13,7 +13,6 @@ from datetime import date, datetime, time as dt_time
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 
-from attendance.models import Shift
 from django.contrib.auth import authenticate, login, logout
 from django.db import transaction
 from django.db.models import Count, Max, Q, Sum
@@ -22,18 +21,20 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
+from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from accounts.sign_in_limit import seconds_to_wait, wait_message
+from attendance.exports import spreadsheet_cell
 from attendance.models import (
     AttendanceLog,
     AttendanceRecord,
     BiometricScanEvent,
     BiometricDevice,
-    DailyTimeSummary,
     DeviceEvent,
     Employee,
     EmployeeSchedule,
@@ -46,6 +47,7 @@ from attendance.models import (
     Shift,
 )
 from attendance.services.attendance_engine import AttendanceEngine
+from attendance.services.employee_removal import EmployeeHasRecords, delete_employee
 from organizations.models import Company, Department
 from payroll.models import (
     Allowance,
@@ -61,7 +63,7 @@ from payroll.forms import compute_hours, compute_salary
 from payroll.services.approval import ApprovalService
 from payroll.services.payroll_engine import PayrollEngine, PayrollEngineError
 
-from .permissions import IsAdminOrHR, IsPayrollOfficer, resolve_role
+from .permissions import ADMIN, ADMIN_ONLY, HR_TEAM, PAYROLL_TEAM, SIGNED_IN, allow, resolve_role
 from .serializers import (
     AttendanceLogSerializer,
     AttendanceRecordSerializer,
@@ -83,36 +85,9 @@ from .serializers import (
     SalaryProfileWriteSerializer,
     ScheduleSerializer,
     ShiftSerializer,
+    SignInSerializer,
     compute_salary_breakdown,
 )
-
-logger = logging.getLogger('api')
-
-HR_WRITE_METHODS = {'POST', 'PATCH', 'PUT', 'DELETE'}
-
-
-def require_hr(request):
-    """Return a 403 response when the user may not mutate workspace data."""
-    if request.method in HR_WRITE_METHODS and not (
-        resolve_role(request.user) in {'admin', 'hr'}
-    ):
-        return Response(
-            {'error': 'You do not have permission to modify this resource.'},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-    return None
-
-
-def require_payroll_officer(request):
-    """Return a 403 response when the user may not mutate payroll data."""
-    if request.method in HR_WRITE_METHODS and not (
-        resolve_role(request.user) in {'admin', 'hr', 'payroll'}
-    ):
-        return Response(
-            {'error': 'You do not have permission to modify payroll data.'},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-    return None
 
 logger = logging.getLogger('api')
 
@@ -146,50 +121,9 @@ def auth_csrf(request):
     return Response({'csrfToken': get_token(request)})
 
 
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def auth_login(request):
-    username = request.data.get('username', '')
-    password = request.data.get('password', '')
-    if not username or not password:
-        return Response(
-            {'error': 'Username and password are required.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-    user = authenticate(request, username=username, password=password)
-    if user is None:
-        return Response(
-            {'error': 'Invalid credentials.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-    login(request, user)
-    return Response({
-        'user': {
-            'id': user.id,
-            'username': user.username,
-            'first_name': user.first_name,
-            'last_name': user.last_name,
-            'email': user.email,
-            'is_staff': user.is_staff,
-            'is_superuser': user.is_superuser,
-        },
-    })
-
-
-@api_view(['POST'])
-@permission_classes([IsAuthenticated])
-def auth_logout(request):
-    logout(request)
-    return Response({'status': 'ok'})
-
-
-@api_view(['GET'])
-@permission_classes([AllowAny])
-def auth_me(request):
-    if not request.user.is_authenticated:
-        return Response({'error': 'Not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
-    user = request.user
-    return Response({
+def _session_payload(user):
+    """What the web app needs to know about the signed-in person."""
+    return {
         'user': {
             'id': user.id,
             'username': user.username,
@@ -201,7 +135,53 @@ def auth_me(request):
             'role': resolve_role(user),
             'groups': list(user.groups.values_list('name', flat=True)),
         },
-    })
+    }
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def auth_login(request):
+    # Django REST framework asks only signed-in people for the CSRF token.
+    SessionAuthentication().enforce_csrf(request)
+    credentials = SignInSerializer(data=request.data)
+    if not credentials.is_valid():
+        return Response(
+            {'error': 'Username and password are required.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    username = credentials.validated_data['username']
+    user = authenticate(
+        request, username=username, password=credentials.validated_data['password'],
+    )
+    if user is None:
+        seconds = seconds_to_wait(request, username)
+        if seconds:
+            return Response(
+                {'error': wait_message(seconds)},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={'Retry-After': str(seconds)},
+            )
+        return Response(
+            {'error': 'Invalid credentials.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    login(request, user)
+    return Response(_session_payload(user))
+
+
+@api_view(['POST'])
+@permission_classes([allow(write=SIGNED_IN)])
+def auth_logout(request):
+    logout(request)
+    return Response({'status': 'ok'})
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def auth_me(request):
+    if not request.user.is_authenticated:
+        return Response({'error': 'Not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
+    return Response(_session_payload(request.user))
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +189,7 @@ def auth_me(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def dashboard_stats(request):
     today = timezone.localdate()
     start_week = today - timezone.timedelta(days=today.weekday())
@@ -254,7 +234,7 @@ def dashboard_stats(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def live_activity(request):
     """Recent scan feed used by the dashboard live panel."""
     limit = min(int(request.query_params.get('limit', 15)), 50)
@@ -269,7 +249,7 @@ def live_activity(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def employees(request):
     if request.method == 'GET':
         qs = Employee.objects.select_related('department').all()
@@ -292,9 +272,6 @@ def employees(request):
             qs = qs.filter(fingerprint_id__isnull=True)
         return paginate(request, qs.order_by('first_name', 'last_name'), EmployeeListSerializer)
 
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     serializer = EmployeeDetailSerializer(data=request.data, context={'request': request})
     serializer.is_valid(raise_exception=True)
     employee = serializer.save()
@@ -305,7 +282,7 @@ def employees(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def employee_detail(request, pk):
     try:
         employee = Employee.objects.select_related('department', 'team', 'manager').get(pk=pk)
@@ -360,9 +337,6 @@ def employee_detail(request, pk):
         return Response(data)
 
     if request.method == 'PATCH':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         serializer = EmployeeDetailSerializer(
             employee, data=request.data, partial=True, context={'request': request},
         )
@@ -370,20 +344,17 @@ def employee_detail(request, pk):
         serializer.save()
         return Response(serializer.data)
 
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
-    employee.delete()
+    try:
+        delete_employee(employee)
+    except EmployeeHasRecords as error:
+        return Response({'error': str(error)}, status=status.HTTP_409_CONFLICT)
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def departments(request):
     if request.method == 'POST':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         payload = dict(request.data)
         if not payload.get('company'):
             first_company = Company.objects.first()
@@ -407,7 +378,7 @@ def departments(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def department_detail(request, pk):
     try:
         department = Department.objects.annotate(employee_count=Count('employee')).get(pk=pk)
@@ -417,9 +388,6 @@ def department_detail(request, pk):
     if request.method == 'GET':
         return Response(DepartmentSerializer(department).data)
 
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     if request.method == 'PATCH':
         serializer = DepartmentSerializer(
             department, data=request.data, partial=True, context={'request': request},
@@ -437,7 +405,7 @@ def department_detail(request, pk):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=HR_TEAM)])
 def devices(request):
     qs = BiometricDevice.objects.select_related('organization').all()
     conn = request.query_params.get('connection')
@@ -449,7 +417,7 @@ def devices(request):
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=HR_TEAM, write=HR_TEAM)])
 def device_detail(request, pk):
     try:
         device = BiometricDevice.objects.select_related('organization').get(pk=pk)
@@ -457,9 +425,6 @@ def device_detail(request, pk):
         return Response({'error': 'Device not found'}, status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'PATCH':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         allowed = {'name', 'location', 'is_active'}
         data = {key: value for key, value in request.data.items() if key in allowed}
         if not data:
@@ -526,7 +491,7 @@ def _broadcast_scan(device, employee, fingerprint_id, scan_type, log_entry, reco
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def attendance_scan(request):
     """Process one fingerprint scan coming from the browser serial bridge.
 
@@ -784,7 +749,7 @@ def attendance_scan(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def attendance_records(request):
     qs = AttendanceRecord.objects.select_related(
         'employee', 'employee__department', 'shift',
@@ -813,7 +778,7 @@ def attendance_records(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=HR_TEAM)])
 def attendance_scan_events(request):
     qs = BiometricScanEvent.objects.select_related(
         'employee', 'employee__department', 'device', 'attendance_log',
@@ -837,7 +802,7 @@ def attendance_scan_events(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def enrollment_start(request):
     """Create an enrollment request and return the fingerprint slot to use.
 
@@ -908,7 +873,7 @@ def enrollment_start(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=HR_TEAM)])
 def enrollment_active(request):
     enrollments = EnrollmentRequest.objects.filter(
         status__in=[
@@ -931,7 +896,7 @@ def enrollment_active(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def schedules(request):
     if request.method == 'GET':
         qs = EmployeeSchedule.objects.select_related('employee', 'department', 'shift').all()
@@ -945,9 +910,6 @@ def schedules(request):
             )
         return paginate(request, qs.order_by('-effective_start'), EmployeeScheduleSerializer)
 
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     serializer = EmployeeScheduleSerializer(data=request.data, context={'request': request})
     serializer.is_valid(raise_exception=True)
     instance = serializer.save()
@@ -957,12 +919,9 @@ def schedules(request):
 
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def shifts(request):
     if request.method == 'POST':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         serializer = ShiftSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -975,15 +934,12 @@ def shifts(request):
 
 
 @api_view(['PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def shift_detail(request, pk):
     try:
         shift = Shift.objects.get(pk=pk)
     except Shift.DoesNotExist:
         return Response({'error': 'Shift not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     if request.method == 'DELETE':
         shift.is_active = False
         shift.save(update_fields=['is_active'])
@@ -1007,12 +963,9 @@ def _schedule_with_counts(pk):
 
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def work_schedules(request):
     if request.method == 'POST':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         serializer = ScheduleSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         schedule = serializer.save()
@@ -1033,7 +986,7 @@ def work_schedules(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def work_schedule_detail(request, pk):
     try:
         schedule = _schedule_with_counts(pk)
@@ -1042,10 +995,6 @@ def work_schedule_detail(request, pk):
 
     if request.method == 'GET':
         return Response(ScheduleSerializer(schedule).data)
-
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
 
     if request.method == 'DELETE':
         # Soft-delete: keeps historical references intact, mirrors Shifts.
@@ -1079,7 +1028,7 @@ def pattern_id_or_none(pattern):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def work_schedule_employees(request, pk):
     """Roster for the assignment picker (active employees + current pattern)."""
     try:
@@ -1105,17 +1054,13 @@ def work_schedule_employees(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def work_schedule_assign(request, pk):
     """Assign one HR work pattern to a set of employees."""
     try:
         schedule = Schedule.objects.get(pk=pk, is_active=True)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
 
     employee_ids = request.data.get('employee_ids')
     if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
@@ -1126,17 +1071,13 @@ def work_schedule_assign(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def work_schedule_unassign(request, pk):
     """Remove the given employees from this pattern (schedule=NULL)."""
     try:
         schedule = Schedule.objects.get(pk=pk)
     except Schedule.DoesNotExist:
         return Response({'error': 'Schedule pattern not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
 
     employee_ids = request.data.get('employee_ids')
     if not isinstance(employee_ids, list) or not all(isinstance(i, int) for i in employee_ids):
@@ -1151,7 +1092,7 @@ def work_schedule_unassign(request, pk):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_summary(request):
     today = timezone.localdate()
     month_payrolls = Payroll.objects.filter(period__year=today.year, period__month=today.month)
@@ -1174,12 +1115,9 @@ def payroll_summary(request):
 
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=PAYROLL_TEAM)])
 def payroll_periods(request):
     if request.method == 'POST':
-        forbidden = require_payroll_officer(request)
-        if forbidden:
-            return forbidden
         today = timezone.localdate()
         year = int(request.data.get('year') or today.year)
         month = int(request.data.get('month') or today.month)
@@ -1271,7 +1209,7 @@ def _payroll_payload(period, payrolls=None):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_period_detail(request, pk):
     try:
         period = PayrollPeriod.objects.select_related('company').get(pk=pk)
@@ -1285,7 +1223,7 @@ def payroll_period_detail(request, pk):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_runs(request):
     qs = Payroll.objects.select_related('employee', 'period').all()
     period_id = request.query_params.get('period')
@@ -1305,7 +1243,7 @@ def payroll_runs(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_employee(request, employee_id):
     try:
         employee = Employee.objects.select_related('department').get(pk=employee_id)
@@ -1319,15 +1257,12 @@ def payroll_employee(request, employee_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_calculate(request, pk):
     try:
         period = PayrollPeriod.objects.get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_payroll_officer(request)
-    if forbidden:
-        return forbidden
     if period.status in {PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID, PayrollPeriod.Status.APPROVED}:
         return Response(
             {'error': f'Payroll period is not open for calculation ({period.status}).'},
@@ -1346,7 +1281,7 @@ def payroll_period_calculate(request, pk):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_period_preview(request, pk):
     """In-memory payroll preview for a period — never writes to the database."""
     try:
@@ -1371,15 +1306,12 @@ def payroll_period_preview(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_approve(request, pk):
     try:
         period = PayrollPeriod.objects.get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_payroll_officer(request)
-    if forbidden:
-        return forbidden
     if period.status in {PayrollPeriod.Status.APPROVED, PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID}:
         return Response({'error': f'Payroll period already finalized ({period.status}).'}, status=status.HTTP_400_BAD_REQUEST)
     if not period.payrolls.exists():
@@ -1395,7 +1327,7 @@ def payroll_period_approve(request, pk):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_export_json(request):
     period_id = request.query_params.get('period')
     period = PayrollPeriod.objects.filter(pk=period_id).first() if period_id else PayrollPeriod.objects.order_by('-year', '-month').first()
@@ -1405,7 +1337,7 @@ def payroll_export_json(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_export_csv(request):
     period_id = request.query_params.get('period')
     period = PayrollPeriod.objects.filter(pk=period_id).first() if period_id else PayrollPeriod.objects.order_by('-year', '-month').first()
@@ -1421,8 +1353,8 @@ def payroll_export_csv(request):
     ])
     for row in _payroll_payload(period)['employees']:
         writer.writerow([
-            row['employee_code'],
-            row['employee_name'],
+            spreadsheet_cell(row['employee_code']),
+            spreadsheet_cell(row['employee_name']),
             row['attendance']['expected_hours'],
             row['attendance']['worked_hours'],
             row['attendance']['overtime_hours'],
@@ -1442,7 +1374,7 @@ def payroll_export_csv(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def reports_overview(request):
     today = timezone.localdate()
     month_start = today.replace(day=1)
@@ -1486,12 +1418,9 @@ def reports_overview(request):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=PAYROLL_TEAM)])
 def salaries(request):
     if request.method == 'POST':
-        forbidden = require_payroll_officer(request)
-        if forbidden:
-            return forbidden
         serializer = SalaryProfileWriteSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
         profile = serializer.save()
@@ -1522,7 +1451,7 @@ def salaries(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=PAYROLL_TEAM)])
 def salary_detail(request, pk):
     try:
         profile = SalaryProfile.objects.select_related(
@@ -1534,9 +1463,6 @@ def salary_detail(request, pk):
     if request.method == 'GET':
         return Response(SalaryProfileListSerializer(profile).data)
 
-    forbidden = require_payroll_officer(request)
-    if forbidden:
-        return forbidden
     if request.method == 'PATCH':
         serializer = SalaryProfileWriteSerializer(
             profile, data=request.data, partial=True, context={'request': request},
@@ -1556,12 +1482,9 @@ def salary_detail(request, pk):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=SIGNED_IN, write=HR_TEAM)])
 def holidays(request):
     if request.method == 'POST':
-        forbidden = require_hr(request)
-        if forbidden:
-            return forbidden
         serializer = HolidaySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -1579,15 +1502,12 @@ def holidays(request):
 
 
 @api_view(['PATCH', 'DELETE'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def holiday_detail(request, pk):
     try:
         holiday = Holiday.objects.get(pk=pk)
     except Holiday.DoesNotExist:
         return Response({'error': 'Holiday not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     if request.method == 'DELETE':
         holiday.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -1602,7 +1522,7 @@ def holiday_detail(request, pk):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def leave_requests(request):
     if request.method == 'POST':
         payload = dict(request.data)
@@ -1625,15 +1545,12 @@ def leave_requests(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def leave_request_action(request, pk, action):
     try:
         leave = LeaveRequest.objects.get(pk=pk)
     except LeaveRequest.DoesNotExist:
         return Response({'error': 'Leave request not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     if leave.status != LeaveRequest.Status.PENDING:
         return Response({'error': f'Leave already {leave.status.lower()}.'}, status=status.HTTP_400_BAD_REQUEST)
     if action == 'approve':
@@ -1659,7 +1576,7 @@ def leave_request_action(request, pk, action):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def overtime_requests(request):
     if request.method == 'POST':
         payload = dict(request.data)
@@ -1680,15 +1597,12 @@ def overtime_requests(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def overtime_request_action(request, pk, action):
     try:
         overtime = OvertimeRequest.objects.get(pk=pk)
     except OvertimeRequest.DoesNotExist:
         return Response({'error': 'Overtime request not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
     if overtime.status != OvertimeRequest.Status.PENDING:
         return Response({'error': f'Request already {overtime.status.lower()}.'}, status=status.HTTP_400_BAD_REQUEST)
     if action == 'approve':
@@ -1711,7 +1625,7 @@ def overtime_request_action(request, pk, action):
 # ---------------------------------------------------------------------------
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def notifications(request):
     unread_only = request.query_params.get('unread') == 'true'
     limit = min(int(request.query_params.get('limit', 50)), 200)
@@ -1726,7 +1640,7 @@ def notifications(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=HR_TEAM)])
 def notification_read(request):
     notification_id = request.data.get('id')
     if notification_id:
@@ -1737,7 +1651,7 @@ def notification_read(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def settings_info(request):
     today = timezone.localdate()
     company = Company.objects.first()
@@ -1764,17 +1678,17 @@ def settings_info(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=SIGNED_IN)])
 def roles(request):
     """Role metadata for gating React pages/actions."""
     role = resolve_role(request.user)
     return Response({
         'role': role,
         'permissions': {
-            'can_manage_workspace': role in {'admin', 'hr'},
-            'can_manage_payroll': role in {'admin', 'hr', 'payroll'},
-            'can_unlock_payroll': role == 'admin',
-            'is_admin': role == 'admin',
+            'can_manage_workspace': role in HR_TEAM,
+            'can_manage_payroll': role in PAYROLL_TEAM,
+            'can_unlock_payroll': role == ADMIN,
+            'is_admin': role == ADMIN,
         },
         'groups': list(request.user.groups.values_list('name', flat=True)),
     })
@@ -1808,16 +1722,13 @@ def _period_totals(period):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_close(request, pk):
     """Advance an APPROVED period to LOCKED; payslips are generated by the service."""
     try:
         period = PayrollPeriod.objects.get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_payroll_officer(request)
-    if forbidden:
-        return forbidden
     if period.status in {PayrollPeriod.Status.LOCKED, PayrollPeriod.Status.PAID}:
         return Response(
             {'error': f'Payroll period is already finalized ({period.status}).'},
@@ -1839,16 +1750,13 @@ def payroll_period_close(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=PAYROLL_TEAM)])
 def payroll_period_pay(request, pk):
     """Advance a LOCKED period to PAID."""
     try:
         period = PayrollPeriod.objects.get(pk=pk)
     except PayrollPeriod.DoesNotExist:
         return Response({'error': 'Payroll period not found'}, status=status.HTTP_404_NOT_FOUND)
-    forbidden = require_payroll_officer(request)
-    if forbidden:
-        return forbidden
     if period.status != PayrollPeriod.Status.LOCKED:
         return Response(
             {'error': f'Period must be LOCKED before marking paid (currently {period.status}).'},
@@ -1864,7 +1772,7 @@ def payroll_period_pay(request, pk):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def payroll_period_payslips(request, pk):
     try:
         period = PayrollPeriod.objects.get(pk=pk)
@@ -1982,7 +1890,7 @@ def _work_pay_payload(employee):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM, write=HR_TEAM)])
 def employee_work_pay(request, pk):
     """HR-facing Work & Pay configuration for one employee.
 
@@ -2004,7 +1912,7 @@ def employee_work_pay(request, pk):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=PAYROLL_TEAM)])
 def salary_compute(request):
     """Stateless derived-values preview for the Work & Pay form.
 
@@ -2055,7 +1963,7 @@ def salary_compute(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(read=PAYROLL_TEAM)])
 def employee_payroll_preview(request, employee_id):
     """Read-only payroll preview for one employee over a payroll period."""
     try:
@@ -2146,18 +2054,13 @@ def employee_payroll_preview(request, employee_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=ADMIN_ONLY)])
+@transaction.atomic
 def simulate_scan(request):
     """Testing hook: inject a fingerprint scan at an explicit timestamp and
     run it through the production scan pipeline so HR can verify Work & Pay
     configuration end-to-end. Admin only; every artefact is tagged simulated.
     """
-    if resolve_role(request.user) != 'admin':
-        return Response(
-            {'error': 'Only administrators can run simulations.'},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
     data = request.data or {}
     try:
         employee = Employee.objects.get(pk=data.get('employee_id'))
@@ -2246,16 +2149,11 @@ def simulate_scan(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([allow(write=ADMIN_ONLY)])
+@transaction.atomic
 def simulation_reset(request):
-    """Testing hook: remove all simulated artefacts for one employee-day and
-    re-run the production calculation (which will mark an absence)."""
-    if resolve_role(request.user) != 'admin':
-        return Response(
-            {'error': 'Only administrators can reset simulations.'},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
+    """Testing hook: remove the simulated scans of one employee-day and work the
+    day out again from the real scans that are left, or as an absence."""
     data = request.data or {}
     try:
         employee = Employee.objects.get(pk=data.get('employee_id'))
@@ -2266,37 +2164,33 @@ def simulation_reset(request):
     except ValueError:
         return Response({'error': 'Invalid date.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    deleted_events = BiometricScanEvent.objects.filter(
+    # A simulated scan is known by both marks that simulate_scan() leaves. The
+    # tag alone is not enough: other code stores what a client sent as payload.
+    simulated = BiometricScanEvent.objects.filter(
         employee=employee, timestamp__date=day, payload__simulated=True,
-    ).delete()[0]
-    deleted_logs = AttendanceLog.objects.filter(employee=employee, timestamp__date=day).delete()[0]
-    deleted_records = AttendanceRecord.objects.filter(employee=employee, date=day).delete()[0]
-    deleted_summaries = DailyTimeSummary.objects.filter(employee=employee, date=day).delete()[0]
+        attendance_log__verification_status=AttendanceLog.VerificationStatus.BYPASSED,
+    )
+    logs = AttendanceLog.objects.filter(pk__in=list(simulated.values_list('attendance_log', flat=True)))
+    deleted_events = simulated.delete()[0]
+    deleted_logs = logs.delete()[0]
 
-    AttendanceEngine().calculate_employee_day(employee, day)
-    fresh_record = AttendanceRecord.objects.filter(employee=employee, date=day).first()
+    record = AttendanceEngine().calculate_employee_day(employee, day)
 
     return Response({
         'success': True,
         'deleted': {
             'biometric_scan_events': deleted_events,
             'attendance_logs': deleted_logs,
-            'attendance_records': deleted_records,
-            'daily_time_summaries': deleted_summaries,
         },
         'day_state': {
             'date': day.isoformat(),
-            'status': fresh_record.status if fresh_record else 'ABSENT',
-            'worked_minutes': fresh_record.worked_minutes if fresh_record else 0,
+            'status': record.status,
+            'worked_minutes': record.worked_minutes,
         },
     })
 
 
 def _apply_work_pay(request, employee):
-    forbidden = require_hr(request)
-    if forbidden:
-        return forbidden
-
     data = request.data or {}
 
     employment_type = data.get('employment_type')

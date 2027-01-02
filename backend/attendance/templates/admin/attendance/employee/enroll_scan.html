@@ -547,7 +547,14 @@
         const icon = type === 'success' ? '✓' : type === 'error' ? '✗' : '●';
         const item = document.createElement('div');
         item.className = 'event-item';
-        item.innerHTML = `<span class="event-time">${time}</span><span class="event-msg ${type}">${icon} ${message}</span>`;
+        const when = document.createElement('span');
+        when.className = 'event-time';
+        when.textContent = time;
+        const what = document.createElement('span');
+        what.className = `event-msg ${type}`;
+        // As text: the message can hold a name or what a reader sent.
+        what.textContent = `${icon} ${message}`;
+        item.append(when, what);
         eventFeed.insertBefore(item, eventFeed.firstChild);
         if (eventFeed.children.length > 15) eventFeed.removeChild(eventFeed.lastChild);
     }

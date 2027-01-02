@@ -5,6 +5,8 @@ import {
   markNotificationRead,
 } from '../api/system.js';
 import { Card, EmptyState, Spinner } from '../components/common/ui.jsx';
+import { hasRole, HR_TEAM } from '../access.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 
 const LEVEL_KIND = { INFO: 'info', WARNING: 'warning', CRITICAL: 'danger' };
@@ -14,6 +16,8 @@ export default function NotificationsPage() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const toast = useToast();
+  const { user } = useAuth();
+  const canMarkRead = hasRole(user, HR_TEAM);
 
   const load = useCallback(() => {
     return listNotifications({ unread: unreadOnly ? 'true' : undefined })
@@ -63,9 +67,11 @@ export default function NotificationsPage() {
             />{' '}
             Unread only
           </label>
-          <button type="button" className="btn btn-sm" disabled={!unreadCount} onClick={markAll}>
-            Mark all read
-          </button>
+          {canMarkRead && (
+            <button type="button" className="btn btn-sm" disabled={!unreadCount} onClick={markAll}>
+              Mark all read
+            </button>
+          )}
         </div>
       )}
     >
@@ -95,7 +101,7 @@ export default function NotificationsPage() {
                   )}
                   {notification.title}
                 </strong>
-                {!notification.is_read && (
+                {!notification.is_read && canMarkRead && (
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"

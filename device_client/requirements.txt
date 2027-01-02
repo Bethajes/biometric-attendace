@@ -1,2 +1,2 @@
-requests>=2.31.0
-pyserial>=3.0
+requests>=2.33.0
+pyserial>=3.5

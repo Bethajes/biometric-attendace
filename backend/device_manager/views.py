@@ -13,6 +13,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 from django.views.generic import DetailView, ListView, TemplateView
 
+from api.permissions import HR_TEAM, json_for
 from attendance.models import (
     BiometricDevice,
     DeviceCommand,
@@ -22,6 +23,7 @@ from attendance.models import (
 )
 from attendance.views import EnterpriseContextMixin, EnterpriseListMixin
 
+from .device_api import device_or_role
 from .services.hardware_service import get_hardware_service
 
 logger = logging.getLogger('device_manager.views')
@@ -189,8 +191,8 @@ class DeviceLogsView(EnterpriseListMixin):
 # AJAX API endpoints
 # ---------------------------------------------------------------------------
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_connect_device(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     svc = get_hardware_service()
@@ -201,8 +203,8 @@ def api_connect_device(request, device_id):
     })
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_disconnect_device(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     svc = get_hardware_service()
@@ -210,8 +212,8 @@ def api_disconnect_device(request, device_id):
     return JsonResponse({'status': 'disconnected'})
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_start_enrollment(request):
     try:
         data = json.loads(request.body)
@@ -329,8 +331,8 @@ def api_start_enrollment(request):
     })
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_delete_fingerprint(request):
     try:
         data = json.loads(request.body)
@@ -356,8 +358,8 @@ def api_delete_fingerprint(request):
     })
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_restart_device(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     svc = get_hardware_service()
@@ -368,8 +370,8 @@ def api_restart_device(request, device_id):
     })
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_request_status(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     svc = get_hardware_service()
@@ -380,8 +382,8 @@ def api_request_status(request, device_id):
     })
 
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_return_to_attendance(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     svc = get_hardware_service()
@@ -393,6 +395,7 @@ def api_return_to_attendance(request, device_id):
 
 
 @require_GET
+@json_for(HR_TEAM)
 def api_device_status(request, device_id):
     device = get_object_or_404(BiometricDevice, pk=device_id)
     return JsonResponse({
@@ -408,6 +411,7 @@ def api_device_status(request, device_id):
 
 
 @require_GET
+@json_for(HR_TEAM)
 def api_enrollment_progress(request, enrollment_id):
     enrollment = get_object_or_404(
         EnrollmentRequest.objects.select_related('employee', 'device'),
@@ -427,6 +431,7 @@ def api_enrollment_progress(request, enrollment_id):
 
 
 @require_GET
+@json_for(HR_TEAM)
 def api_recent_events(request):
     limit = min(int(request.GET.get('limit', 20)), 100)
     events = DeviceEvent.objects.select_related(
@@ -449,6 +454,7 @@ def api_recent_events(request):
 
 
 @require_GET
+@json_for(HR_TEAM)
 def api_enrollment_list(request):
     enrollments = EnrollmentRequest.objects.filter(
         status__in=[EnrollmentRequest.Status.PENDING,
@@ -476,9 +482,12 @@ def api_enrollment_list(request):
 
 @csrf_exempt
 @require_POST
+@device_or_role(HR_TEAM)
 def api_process_arduino_message(request, device_id):
     """Endpoint for the bridge to push Arduino messages into Django."""
     device = get_object_or_404(BiometricDevice, pk=device_id)
+    if request.device and request.device.pk != device.pk:
+        return JsonResponse({'error': 'This key belongs to another device'}, status=403)
     try:
         data = json.loads(request.body)
     except json.JSONDecodeError:

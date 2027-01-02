@@ -1,6 +1,6 @@
 """HR-facing device management views.
 
-These views are session-authenticated and allow HR administrators to:
+These views are for HR and administrators, who can:
 - Create new devices (generating pairing codes)
 - Test device connectivity
 - Enable/disable devices
@@ -16,10 +16,10 @@ from django.db.models import Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 from django.views.generic import CreateView, DetailView, ListView
 
+from api.permissions import HR_TEAM, json_for
 from attendance.models import (
     BiometricDevice,
     DeviceCommand,
@@ -69,6 +69,7 @@ class CloudDeviceListView(EnterpriseContextMixin, ListView):
 # ---------------------------------------------------------------------------
 
 @require_POST
+@json_for(HR_TEAM)
 def api_create_cloud_device(request):
     """Create a new cloud device and generate a pairing code.
 
@@ -79,9 +80,6 @@ def api_create_cloud_device(request):
             "device_type": "ARDUINO_FINGERPRINT"
         }
     """
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-
     try:
         data = json.loads(request.body)
     except (json.JSONDecodeError, ValueError):
@@ -138,16 +136,13 @@ def api_create_cloud_device(request):
 # Regenerate Pairing Code
 # ---------------------------------------------------------------------------
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_regenerate_pairing_code(request, device_id):
     """Generate a new pairing code for a device.
 
     Expects: POST with CSRF token
     """
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-
     device = get_object_or_404(BiometricDevice, pk=device_id)
 
     device.pairing_code = BiometricDevice.generate_pairing_code()
@@ -168,17 +163,14 @@ def api_regenerate_pairing_code(request, device_id):
 # Test Device
 # ---------------------------------------------------------------------------
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_test_device(request, device_id):
     """Send a test command to a cloud device.
 
     This sends a DEVICE_STATUS command to the device. If the device responds
     within a reasonable time, it's working.
     """
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-
     device = get_object_or_404(BiometricDevice, pk=device_id)
 
     if device.status not in (BiometricDevice.Status.ONLINE, BiometricDevice.Status.BUSY):
@@ -222,16 +214,13 @@ def api_test_device(request, device_id):
 # Disable / Enable Device
 # ---------------------------------------------------------------------------
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_toggle_device(request, device_id):
     """Enable or disable a cloud device.
 
     Expects JSON: { "action": "disable" | "enable" }
     """
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-
     device = get_object_or_404(BiometricDevice, pk=device_id)
 
     try:
@@ -267,17 +256,17 @@ def api_toggle_device(request, device_id):
 # Remove Device
 # ---------------------------------------------------------------------------
 
-@csrf_exempt
 @require_POST
+@json_for(HR_TEAM)
 def api_remove_device(request, device_id):
     """Soft-delete a device (marks as disabled and inactive)."""
-    if not request.user.is_authenticated:
-        return JsonResponse({'error': 'Authentication required'}, status=401)
-
     device = get_object_or_404(BiometricDevice, pk=device_id)
     device.status = BiometricDevice.Status.DISABLED
     device.is_active = False
-    device.api_key = ''
-    device.save(update_fields=['status', 'is_active', 'api_key'])
+    # None, not '': the column is unique, so two removed devices cannot share ''.
+    device.api_key = None
+    # A code that was never used must not bring the device back.
+    device.pairing_code_used = True
+    device.save(update_fields=['status', 'is_active', 'api_key', 'pairing_code_used'])
 
     return JsonResponse({'status': 'removed'})

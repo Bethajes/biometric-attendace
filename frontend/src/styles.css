@@ -104,6 +104,7 @@ a {
 
 .nav {
   display: grid;
+  align-content: start;
   gap: 4px;
   margin-top: 18px;
   flex: 1;
