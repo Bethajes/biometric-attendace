@@ -59,14 +59,13 @@ def parse_database_url(db_url):
         raise ImproperlyConfigured('DATABASE_URL environment variable is not set.')
     if db_url.startswith('sqlite:///'):
         path = db_url[10:]
-        if path.startswith('/'):
-            return {
-                'ENGINE': 'django.db.backends.sqlite3',
-                'NAME': path,
-            }
         return {
             'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': str(BASE_DIR / path),
+            'NAME': path if path.startswith('/') else str(BASE_DIR / path),
+            # A transaction takes its turn when it starts. Otherwise one that reads
+            # first and writes later fails at once with "database is locked" if
+            # another request wrote in between, and no waiting time helps.
+            'OPTIONS': {'transaction_mode': 'IMMEDIATE', 'timeout': 20},
         }
     url = urllib.parse.urlparse(db_url)
     if url.scheme in ('postgres', 'postgresql'):
@@ -191,7 +190,7 @@ REST_FRAMEWORK = {
 }
 
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'Africa/Nairobi'
+TIME_ZONE = 'Africa/Addis_Ababa'
 USE_I18N = True
 USE_TZ = True
 
