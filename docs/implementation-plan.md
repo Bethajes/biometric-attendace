@@ -223,6 +223,13 @@ The list below describes the state before that pull request.
 
 **Done when:** the conversion table above passes on copies of real data, and every scan path goes through the ingestion service.
 
+**Status on 2 January 2027:** built, except for two parts.
+
+- Done: organizations, roles, the ingestion service for all six ways in, two times for every scan, enrollments, keys kept as hashes, the audit log, the [device protocol](device-protocol.md), the automatic checks and the timezone.
+- Still to do, in a pull request of its own: `/api/v1/` with one error format, paging, filters and generated documentation, and the split of `api/views.py`. Do this before phases 3 and 4 start.
+- Still to check: the conversion table has passed on made-up records only. The [test on a copy of the live database](cpanel-deployment.md#try-the-first-update-on-a-copy) needs somebody who can open the server.
+- Left for later releases, as the rules above ask: `company` and the organization of a reader become required, and `BiometricDevice.api_key` and `Employee.fingerprint_id` go away.
+
 ## Phase 3: employees, leave and holidays
 
 - **Profiles.** Photo, position, location, status history, leave and overtime history. New tables go in the `employees` app, which exists as an empty folder today.

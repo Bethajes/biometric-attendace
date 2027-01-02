@@ -20,6 +20,7 @@ Setup steps and the test command are in [docs/deployment.md](docs/deployment.md#
 | [Architecture](docs/architecture.md) | How the application works today |
 | [Database](docs/database.md) | Tables, migrations and what to know before changing them |
 | [Devices](docs/device-architecture.md) | The fingerprint reader, its messages and what works |
+| [Device protocol](docs/device-protocol.md) | How the coming network terminal will talk to the server |
 | [Terminal hardware](docs/hardware-selection.md) | The chosen parts for the new terminal, what to order and what to measure |
 | [Fingerprint sensor security](docs/fingerprint-sensor-security.md) | What the chosen sensor does not protect, and what the terminal must do about it |
 | [Deployment](docs/deployment.md) | Local setup, Docker and environment variables |

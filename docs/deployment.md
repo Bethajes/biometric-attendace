@@ -28,7 +28,7 @@ Open <http://localhost:5173/app/>. The fingerprint reader needs Chrome or Edge.
 
 Redis is optional here. Without it, each scan logs an error about live events, and is still saved.
 
-Run the tests from `backend/` with `python manage.py test`. They use SQLite unless `TEST_DATABASE_URL` is set.
+Run the tests from `backend/` with `python manage.py test`. They use SQLite unless `TEST_DATABASE_URL` is set. Every pull request runs them on both databases, together with the other checks in `.github/workflows/checks.yml`.
 
 ## Docker and Render
 

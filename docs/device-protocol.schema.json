@@ -1,0 +1,650 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Device protocol, version 1",
+  "description": "Explained in device-protocol.md. Each message is one entry of $defs, such as sync.request.",
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "time": {
+      "type": "string",
+      "description": "With the offset from UTC.",
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)$"
+    },
+    "scan": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "scan"
+        },
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "sequence_number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scanned_at": {
+          "$ref": "#/$defs/time"
+        },
+        "clock_reliable": {
+          "type": "boolean"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "offline_guess": {
+          "enum": [
+            "IN",
+            "OUT",
+            null
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "sequence_number",
+        "scanned_at",
+        "clock_reliable",
+        "slot"
+      ]
+    },
+    "command_result": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "command_result"
+        },
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "sequence_number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scanned_at": {
+          "$ref": "#/$defs/time"
+        },
+        "clock_reliable": {
+          "type": "boolean"
+        },
+        "command_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "succeeded": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "sequence_number",
+        "scanned_at",
+        "clock_reliable",
+        "command_id",
+        "succeeded"
+      ]
+    },
+    "event": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/scan"
+        },
+        {
+          "$ref": "#/$defs/command_result"
+        }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "outcome": {
+          "enum": [
+            "accepted",
+            "duplicate",
+            "refused",
+            "retry"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "accepted",
+            "unknown_finger",
+            "too_soon",
+            "not_employed",
+            "other_organization",
+            "ambiguous_slot",
+            "just_enrolled",
+            "device_disabled",
+            "time_in_future",
+            "employee_mismatch",
+            "server_error"
+          ]
+        },
+        "scan_type": {
+          "enum": [
+            "IN",
+            "OUT",
+            null
+          ]
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "outcome",
+        "reason"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "retry"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "server_error"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "not": {
+                  "const": "server_error"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "accepted"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "accepted"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "refused"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "not": {
+                  "const": "accepted"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "command": {
+      "type": "object",
+      "properties": {
+        "command_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "type": {
+          "enum": [
+            "enroll",
+            "delete",
+            "restart",
+            "update_configuration"
+          ]
+        },
+        "expires_at": {
+          "$ref": "#/$defs/time"
+        },
+        "slot": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "command_id",
+        "type",
+        "expires_at"
+      ],
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "enroll",
+              "delete"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "slot"
+        ]
+      }
+    },
+    "register.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "code": {
+          "type": "string"
+        },
+        "hardware_id": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "firmware_version": {
+          "type": "string"
+        },
+        "template_capacity": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "protocol",
+        "code",
+        "hardware_id",
+        "model",
+        "firmware_version",
+        "template_capacity"
+      ]
+    },
+    "register.response": {
+      "type": "object",
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "key": {
+          "type": "string"
+        },
+        "server_time": {
+          "$ref": "#/$defs/time"
+        }
+      },
+      "required": [
+        "device_id",
+        "key",
+        "server_time"
+      ]
+    },
+    "authenticate.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "device_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "new_key_wanted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "protocol",
+        "device_id"
+      ]
+    },
+    "authenticate.response": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "expires_in": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "server_time": {
+          "$ref": "#/$defs/time"
+        },
+        "new_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "token",
+        "expires_in",
+        "server_time"
+      ]
+    },
+    "events.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "event": {
+          "$ref": "#/$defs/event"
+        }
+      },
+      "required": [
+        "protocol",
+        "event"
+      ]
+    },
+    "events.response": {
+      "type": "object",
+      "properties": {
+        "result": {
+          "$ref": "#/$defs/result"
+        },
+        "server_time": {
+          "$ref": "#/$defs/time"
+        }
+      },
+      "required": [
+        "result",
+        "server_time"
+      ]
+    },
+    "sync.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/event"
+          },
+          "minItems": 1,
+          "maxItems": 50
+        }
+      },
+      "required": [
+        "protocol",
+        "events"
+      ]
+    },
+    "sync.response": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/result"
+          }
+        },
+        "server_time": {
+          "$ref": "#/$defs/time"
+        }
+      },
+      "required": [
+        "results",
+        "server_time"
+      ]
+    },
+    "configuration.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "protocol",
+        "version"
+      ]
+    },
+    "configuration.response": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "repeat_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "heartbeat_seconds": {
+          "type": "integer",
+          "minimum": 10
+        },
+        "change_key": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "name",
+        "timezone",
+        "language",
+        "repeat_seconds",
+        "heartbeat_seconds",
+        "change_key"
+      ]
+    },
+    "heartbeat.request": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": 1
+        },
+        "device_time": {
+          "$ref": "#/$defs/time"
+        },
+        "clock_reliable": {
+          "type": "boolean"
+        },
+        "firmware_version": {
+          "type": "string"
+        },
+        "configuration_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_sequence_number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "storage_free_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "templates_used": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "battery_percent": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_mains": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "case_open": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "protocol",
+        "device_time",
+        "clock_reliable",
+        "firmware_version",
+        "configuration_version",
+        "pending_events",
+        "last_sequence_number"
+      ]
+    },
+    "heartbeat.response": {
+      "type": "object",
+      "properties": {
+        "server_time": {
+          "$ref": "#/$defs/time"
+        },
+        "configuration_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          }
+        }
+      },
+      "required": [
+        "server_time",
+        "configuration_version",
+        "commands"
+      ]
+    },
+    "error.response": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ]
+        }
+      },
+      "required": [
+        "error"
+      ]
+    }
+  }
+}
