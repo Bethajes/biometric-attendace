@@ -3,7 +3,9 @@
 import json
 from datetime import timedelta
 
+from django.contrib.auth.models import User
 from django.test import Client, TestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from attendance.models import (
@@ -132,6 +134,43 @@ class PairingAPITests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 401)
+
+
+class DeviceKeyInAdminTests(TestCase):
+    """A PC or a script needs a key, and Django admin is the page that makes it."""
+
+    def setUp(self):
+        Employee.objects.create(organization_id='E-1', first_name='Abel', last_name='Tesfaye', fingerprint_id=7)
+        self.reader = BiometricDevice.objects.create(
+            device_id='PC-1', name='Reception', organization=Company.objects.create(name='Acme Corp', slug='acme-corp'),
+        )
+        self.client.force_login(User.objects.create_superuser('boss'))
+
+    def make_key(self):
+        self.client.post(reverse('admin:attendance_biometricdevice_changelist'), {
+            'action': 'make_new_key', '_selected_action': [self.reader.pk],
+        })
+        self.reader.refresh_from_db()
+        return self.reader.api_key
+
+    def scan(self, key):
+        return Client(enforce_csrf_checks=True).post(
+            '/api/attendance/', {'fingerprint_id': 7}, content_type='application/json',
+            headers={'Authorization': f'Bearer {key}'},
+        ).status_code
+
+    def test_a_key_made_in_the_admin_works(self):
+        key = self.make_key()
+        self.assertTrue(key)
+        page = reverse('admin:attendance_biometricdevice_change', args=[self.reader.pk])
+        self.assertContains(self.client.get(page), key)
+        self.assertEqual(self.scan(key), 201)
+
+    def test_a_new_key_ends_the_old_one(self):
+        old, new = self.make_key(), self.make_key()
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.scan(old), 401)
+        self.assertEqual(self.scan(new), 201)
 
 
 class DeviceAuthTests(TestCase):

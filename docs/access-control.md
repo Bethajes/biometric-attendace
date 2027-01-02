@@ -26,9 +26,16 @@ If every row in **Failed sign-ins** shows the same address, a proxy stands in fr
 
 ## Fingerprint readers
 
-- A reader on a PC (`device_client/`) has its own key. It gets the key when it is paired, and sends it as `Authorization: Bearer <key>`.
-- The older addresses `/api/attendance/` and `/api/enrollment/...` need that key too. A script of your own that calls them must send it.
 - A reader that is connected to the browser works while an HR officer or administrator is signed in.
+- A reader on a PC (`device_client/`) needs a key, and so does a script of your own that calls `/api/attendance/` or `/api/enrollment/...`.
+
+To make a key, open `/admin/`, then **Biometric Devices**:
+
+1. Add a reader for that PC or script, choose its organization, and save. Do not share one with the browser: connecting a reader there gives it another key.
+2. In the list, tick the reader, choose the action **Make a new key**, and press **Run**.
+3. Open the reader, and copy the key under **Authentication**.
+
+The PC program reads the key from the environment variable `SMARTATTEND_API_KEY`, and the address of the site from `SMARTATTEND_API_URL`. Its pairing with a code does not work yet. A script sends the key as `Authorization: Bearer <key>`. Making a new key ends the old one at once.
 
 ## Records that cannot be deleted
 

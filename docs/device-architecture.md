@@ -1,6 +1,6 @@
 # Devices and fingerprint reader
 
-How the reader and the server work together at commit `924449c`, checked on 1 January 2027.
+How the reader and the server work together since the urgent fixes (pull request 2), checked on 1 January 2027.
 
 > [!IMPORTANT]
 > No physical reader was available. The results below come from the real firmware source, compiled for a PC and run against a simulated sensor. They show how the software behaves. They do not show sensor quality, wiring or timing on real hardware.
@@ -26,8 +26,8 @@ Matching happens inside the sensor. Only the slot number and a score cross the U
 
 | | Browser (Web Serial) | Device Client on a PC | Listener on the server |
 | --- | --- | --- | --- |
-| Start it | "Connect" in the web app, in Chrome or Edge | `python -m device_client` | `python manage.py listen_devices` |
-| Connect | Works | Pairing with a code fails; works if the key is set by hand | Works |
+| Start it | "Connect" in the web app, in Chrome or Edge, while an HR officer or administrator is signed in | `python -m device_client` | `python manage.py listen_devices` |
+| Connect | Works | Pairing with a code fails. Works with a [key made in Django admin](access-control.md#fingerprint-readers) | Works |
 | Enroll a finger | Works | The finger is stored, but the request stays "dispatched" | The finger is stored, but the server never learns it. It keeps asking the reader to enroll, so nobody can clock in. |
 | Scan while online | Works | Works | Works, without recording which device it was |
 | Scan during an outage | Lost | Kept, then saved with the time of the upload | Not applicable |
@@ -81,7 +81,7 @@ All are under `/devices/api/v2/` and expect `Authorization: Bearer <key>`.
 | `enrollment/next/`, `enrollment/<id>/complete/`, `enrollment/<id>/fail/` | GET, POST | Enrollment |
 | `message/` | POST | Forward a raw line from the reader |
 
-The web app has no page that registers a device or shows a pairing code.
+The web app has no page that registers a device or shows a pairing code. Django admin registers a device and makes its key.
 
 ## Device Client commands
 
