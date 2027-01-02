@@ -792,6 +792,7 @@ class TimeTrackingEngine:
     def _get_holiday(self, employee: Employee, work_date: date) -> Optional[Holiday]:
         return (
             Holiday.objects.filter(date=work_date)
+            .filter(Q(company__isnull=True) | Q(company=employee.company_id))
             .filter(Q(department__isnull=True) | Q(department=employee.department))
             .filter(Q(office_location__isnull=True) | Q(office_location=employee.office_location))
             .first()

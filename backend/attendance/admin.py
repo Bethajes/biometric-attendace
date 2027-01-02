@@ -1,9 +1,13 @@
 from django.contrib import admin, messages
-from django.db.models import Max
 from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import path, reverse
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
+
+from device_manager.services.credentials import has_key, issue_key
+from device_manager.services.enrollment import EnrollmentRefused, start_enrollment
+from device_manager.services.hardware_service import get_hardware_service
+from organizations.access import limit
 
 from .models import (
     AttendanceBreak,
@@ -35,11 +39,11 @@ from .models import (
 
 @admin.register(AttendancePolicy)
 class AttendancePolicyAdmin(admin.ModelAdmin):
-    list_display = ('name', 'grace_period_minutes', 'late_threshold_minutes', 'auto_checkout_enabled', 'duplicate_scan_prevention', 'is_active')
-    list_filter = ('is_active', 'auto_checkout_enabled', 'duplicate_scan_prevention')
+    list_display = ('name', 'company', 'grace_period_minutes', 'late_threshold_minutes', 'auto_checkout_enabled', 'duplicate_scan_prevention', 'is_active')
+    list_filter = ('company', 'is_active', 'auto_checkout_enabled', 'duplicate_scan_prevention')
     search_fields = ('name',)
     fieldsets = (
-        ('Basic Info', {'fields': ('name', 'description', 'is_active')}),
+        ('Basic Info', {'fields': ('company', 'name', 'description', 'is_active')}),
         ('Time Thresholds', {'fields': ('grace_period_minutes', 'late_threshold_minutes', 'absent_threshold_minutes', 'early_checkout_threshold_minutes')}),
         ('Overtime', {'fields': ('overtime_starts_after_minutes', 'minimum_overtime_minutes', 'max_overtime_minutes')}),
         ('Auto Checkout', {'fields': ('auto_checkout_enabled', 'auto_checkout_time')}),
@@ -51,11 +55,11 @@ class AttendancePolicyAdmin(admin.ModelAdmin):
 
 @admin.register(OfficeLocation)
 class OfficeLocationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'city', 'country', 'is_headquarters', 'is_active')
-    list_filter = ('is_active', 'is_headquarters', 'country')
+    list_display = ('id', 'name', 'company', 'city', 'country', 'is_headquarters', 'is_active')
+    list_filter = ('company', 'is_active', 'is_headquarters', 'country')
     search_fields = ('name', 'city', 'address')
     fieldsets = (
-        (None, {'fields': ('name', 'address', 'city', 'state', 'country', 'is_active', 'is_headquarters')}),
+        (None, {'fields': ('company', 'branch', 'name', 'address', 'city', 'state', 'country', 'is_active', 'is_headquarters')}),
         ('Configuration', {'fields': ('timezone', 'latitude', 'longitude', 'geo_fence_radius_meters')}),
     )
 
@@ -139,11 +143,11 @@ class RemoteWorkLogAdmin(admin.ModelAdmin):
 
 @admin.register(Shift)
 class ShiftAdmin(admin.ModelAdmin):
-    list_display = ('name', 'start_time', 'end_time', 'grace_period_minutes', 'late_threshold_minutes', 'absent_threshold_minutes', 'is_active')
-    list_filter = ('is_active', 'is_overnight')
+    list_display = ('name', 'company', 'start_time', 'end_time', 'grace_period_minutes', 'late_threshold_minutes', 'absent_threshold_minutes', 'is_active')
+    list_filter = ('company', 'is_active', 'is_overnight')
     search_fields = ('name',)
     fieldsets = (
-        ('Basic Info', {'fields': ('name', 'is_active', 'is_overnight')}),
+        ('Basic Info', {'fields': ('company', 'name', 'is_active', 'is_overnight')}),
         ('Schedule', {'fields': ('start_time', 'end_time')}),
         ('Thresholds', {'fields': ('grace_period_minutes', 'late_threshold_minutes', 'absent_threshold_minutes', 'early_checkout_threshold_minutes')}),
         ('Overtime', {'fields': ('overtime_starts_after_minutes', 'minimum_overtime_minutes')}),
@@ -153,15 +157,15 @@ class ShiftAdmin(admin.ModelAdmin):
 @admin.register(Schedule)
 class ScheduleAdmin(admin.ModelAdmin):
     list_display = (
-        'name', 'shift_type', 'working_days_display', 'start_time', 'end_time',
+        'name', 'company', 'shift_type', 'working_days_display', 'start_time', 'end_time',
         'grace_period_mins', 'weekly_hours_required', 'employee_count', 'is_active',
     )
-    list_filter = ('shift_type', 'is_active')
+    list_filter = ('company', 'shift_type', 'is_active')
     search_fields = ('name',)
     readonly_fields = ('created_at', 'updated_at', 'employee_count')
     list_per_page = 25
     fieldsets = (
-        ('Pattern', {'fields': ('name', 'shift_type', 'is_active')}),
+        ('Pattern', {'fields': ('company', 'name', 'shift_type', 'is_active')}),
         ('Working Days', {'fields': ('working_days_display', 'working_days')}),
         ('Fixed Hours', {'fields': ('start_time', 'end_time', 'grace_period_mins'), 'classes': ('collapse',)}),
         ('Flexible Hours', {'fields': ('weekly_hours_required',), 'classes': ('collapse',)}),
@@ -199,18 +203,18 @@ class EmployeeScheduleAdmin(admin.ModelAdmin):
 @admin.register(ScheduleTemplate)
 class ScheduleTemplateAdmin(admin.ModelAdmin):
     list_display = ('name', 'template_type', 'shift', 'is_active')
-    list_filter = ('template_type', 'is_active')
+    list_filter = ('company', 'template_type', 'is_active')
     search_fields = ('name',)
     autocomplete_fields = ('shift',)
 
 
 @admin.register(Holiday)
 class HolidayAdmin(admin.ModelAdmin):
-    list_display = ('date', 'name', 'department', 'office_location', 'is_paid')
-    list_filter = ('date', 'department', 'office_location', 'is_paid')
+    list_display = ('date', 'name', 'company', 'department', 'office_location', 'is_paid')
+    list_filter = ('company', 'date', 'department', 'office_location', 'is_paid')
     search_fields = ('name',)
     fieldsets = (
-        (None, {'fields': ('name', 'date', 'is_paid')}),
+        (None, {'fields': ('company', 'name', 'date', 'is_paid')}),
         ('Scope', {'fields': ('department', 'office_location')}),
     )
 
@@ -277,10 +281,18 @@ class SystemSettingAdmin(admin.ModelAdmin):
 @admin.register(AuditLog)
 class AuditLogAdmin(admin.ModelAdmin):
     list_display = ('timestamp', 'user', 'action', 'model_name', 'object_repr', 'ip_address')
-    list_filter = ('action', 'model_name', 'timestamp')
+    list_filter = ('company', 'action', 'model_name', 'timestamp')
     search_fields = ('user__username', 'object_repr', 'model_name')
-    readonly_fields = ('timestamp',)
     list_per_page = 25
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(EnrollmentRequest)
@@ -301,23 +313,23 @@ class EnrollmentRequestAdmin(admin.ModelAdmin):
 
 @admin.register(Employee)
 class EmployeeAdmin(admin.ModelAdmin):
-    list_display = ('id', 'organization_id', 'first_name', 'last_name', 'department', 'team', 'job_title', 'employment_type', 'employment_status', 'fingerprint_id', 'enrollment_status')
-    list_filter = ('department', 'team', 'job_title', 'employment_type', 'employment_status', 'office_location')
+    list_display = ('id', 'organization_id', 'company', 'first_name', 'last_name', 'department', 'team', 'job_title', 'employment_type', 'employment_status', 'fingerprint_id', 'enrollment_status')
+    list_filter = ('company', 'department', 'team', 'job_title', 'employment_type', 'employment_status', 'office_location')
     search_fields = ('organization_id', 'first_name', 'last_name', 'email', 'fingerprint_id')
     autocomplete_fields = ('department', 'office_location', 'team', 'manager', 'attendance_policy')
     change_form_template = 'admin/attendance/employee/change_form.html'
     actions = ('register_fingerprint_action',)
-    readonly_fields = ('created_at', 'updated_at')
+    readonly_fields = ('public_id', 'fingerprint_id', 'created_at', 'updated_at')
     list_per_page = 25
     fieldsets = (
-        ('Personal Information', {'fields': ('organization_id', 'first_name', 'last_name', 'email', 'phone', 'date_of_birth', 'gender', 'address')}),
+        ('Personal Information', {'fields': ('company', 'organization_id', 'first_name', 'last_name', 'email', 'phone', 'date_of_birth', 'gender', 'address')}),
         ('Employment', {'fields': ('department', 'team', 'manager', 'job_title', 'employment_type', 'employment_status', 'office_location', 'work_location_name', 'hire_date')}),
         ('Contract', {'fields': ('contract_start_date', 'contract_end_date', 'resignation_date', 'termination_date'), 'classes': ('collapse',)}),
         ('Working Hours', {'fields': ('weekly_working_days', 'expected_weekly_hours', 'expected_monthly_hours')}),
         ('Attendance', {'fields': ('attendance_policy',)}),
         ('Biometrics', {'fields': ('fingerprint_id', 'face_profile'), 'description': 'Fingerprint ID is assigned during enrollment.'}),
         ('Emergency Contact', {'fields': ('emergency_contact_name', 'emergency_contact_phone'), 'classes': ('collapse',)}),
-        ('Metadata', {'fields': ('created_at', 'updated_at'), 'classes': ('collapse',)}),
+        ('Metadata', {'fields': ('public_id', 'created_at', 'updated_at'), 'classes': ('collapse',)}),
     )
 
     def get_urls(self):
@@ -339,44 +351,25 @@ class EmployeeAdmin(admin.ModelAdmin):
 
     enrollment_status.short_description = 'Enrollment Status'
 
-    def _find_active_device(self):
-        return BiometricDevice.objects.filter(
+    def _enroll(self, request, employee):
+        """Ask a reader of the employee's organization for the finger."""
+        device = limit(BiometricDevice, {employee.company_id} if employee.company_id else None).filter(
             is_active=True,
-        ).exclude(
-            status=BiometricDevice.Status.OFFLINE,
-        ).order_by('name').first()
-
-    def _get_or_create_enrollment(self, employee, device):
-        existing = EnrollmentRequest.objects.filter(
-            employee=employee,
-            status__in=[
-                EnrollmentRequest.Status.PENDING,
-                EnrollmentRequest.Status.DISPATCHED,
-                EnrollmentRequest.Status.IN_PROGRESS,
-            ],
-        ).select_related('device').first()
-
-        if existing:
-            return existing, True
-
-        return EnrollmentRequest.objects.create(
-            employee=employee,
-            fingerprint_id=employee.fingerprint_id,
-            device=device,
-            status=EnrollmentRequest.Status.PENDING,
-        ), False
-
-    def _dispatch_to_hardware(self, enrollment, device, employee):
-        try:
-            from device_manager.services.hardware_service import get_hardware_service
-            svc = get_hardware_service()
-            svc.start_enrollment(device, employee, enrollment.fingerprint_id)
-        except Exception as exc:
-            import logging
-            logging.getLogger('attendance.admin').warning(
-                'Failed to dispatch enrollment %s to hardware: %s',
-                enrollment.pk, exc,
+        ).exclude(status=BiometricDevice.Status.OFFLINE).order_by('name').first()
+        if not device:
+            self.message_user(
+                request, 'No active biometric device available. Connect a device first.', level=messages.ERROR,
             )
+            return None
+        try:
+            enrollment, created = start_enrollment(employee, device, request.user, give_up_stale=False)
+        except EnrollmentRefused as error:
+            self.message_user(request, str(error), level=messages.ERROR)
+            return None
+        # The program of a reader with a key fetches the request by itself.
+        if created and not has_key(device):
+            get_hardware_service().dispatch_enrollment(enrollment)
+        return redirect('enroll_scan', enrollment_id=enrollment.pk)
 
     def register_fingerprint_action(self, request, queryset):
         if queryset.count() != 1:
@@ -387,60 +380,15 @@ class EmployeeAdmin(admin.ModelAdmin):
             )
             return
 
-        employee = queryset.first()
-
-        if employee.fingerprint_id is None:
-            max_fingerprint = Employee.objects.aggregate(
-                max_id=Max('fingerprint_id'),
-            ).get('max_id') or 0
-            employee.fingerprint_id = max_fingerprint + 1
-            employee.save(update_fields=['fingerprint_id'])
-
-        device = self._find_active_device()
-        if not device:
-            self.message_user(
-                request,
-                'No active biometric device available. Connect a device first.',
-                level=messages.ERROR,
-            )
-            return
-
-        enrollment, already_in_progress = self._get_or_create_enrollment(employee, device)
-
-        if not already_in_progress:
-            self._dispatch_to_hardware(enrollment, device, employee)
-
-        return redirect('enroll_scan', enrollment_id=enrollment.pk)
+        return self._enroll(request, queryset.first())
 
     register_fingerprint_action.short_description = 'Enroll Fingerprint'
 
     def enroll_fingerprint_view(self, request, object_id):
         employee = get_object_or_404(Employee, pk=object_id)
-
-        if employee.fingerprint_id is None:
-            max_fingerprint = Employee.objects.aggregate(
-                max_id=Max('fingerprint_id'),
-            ).get('max_id') or 0
-            employee.fingerprint_id = max_fingerprint + 1
-            employee.save(update_fields=['fingerprint_id'])
-
-        device = self._find_active_device()
-        if not device:
-            self.message_user(
-                request,
-                'No active biometric device available.',
-                level=messages.ERROR,
-            )
-            return HttpResponseRedirect(
-                reverse('admin:attendance_employee_change', args=[employee.pk])
-            )
-
-        enrollment, already_in_progress = self._get_or_create_enrollment(employee, device)
-
-        if not already_in_progress:
-            self._dispatch_to_hardware(enrollment, device, employee)
-
-        return redirect('enroll_scan', enrollment_id=enrollment.pk)
+        return self._enroll(request, employee) or HttpResponseRedirect(
+            reverse('admin:attendance_employee_change', args=[employee.pk])
+        )
 
 
 @admin.register(BiometricDevice)
@@ -448,7 +396,7 @@ class BiometricDeviceAdmin(admin.ModelAdmin):
     list_display = ('name', 'device_id', 'organization', 'device_type', 'mode', 'status', 'template_count', 'firmware_version', 'client_version', 'last_seen_at', 'is_active')
     list_filter = ('device_type', 'mode', 'status', 'is_active', 'organization')
     search_fields = ('device_id', 'name', 'firmware_version', 'client_version', 'location')
-    readonly_fields = ('created_at', 'updated_at', 'last_seen_at', 'pairing_code', 'pairing_code_expires_at', 'pairing_code_used', 'api_key')
+    readonly_fields = ('created_at', 'updated_at', 'last_seen_at', 'pairing_code', 'pairing_code_expires_at', 'pairing_code_used', 'keys')
     fieldsets = (
         ('Organization', {'fields': ('organization',)}),
         ('Device Info', {'fields': ('device_id', 'name', 'location', 'device_type', 'is_active')}),
@@ -457,7 +405,7 @@ class BiometricDeviceAdmin(admin.ModelAdmin):
         ('Status', {'fields': ('mode', 'status', 'firmware_version', 'client_version', 'template_count', 'last_seen_at', 'last_error')}),
         ('Pairing', {'fields': ('pairing_code', 'pairing_code_expires_at', 'pairing_code_used'), 'classes': ('collapse',)}),
         ('Authentication', {
-            'fields': ('api_key',),
+            'fields': ('keys',),
             'description': 'The key that a PC program or a script sends. Make one with an action of the list of readers.',
             'classes': ('collapse',),
         }),
@@ -471,10 +419,21 @@ class BiometricDeviceAdmin(admin.ModelAdmin):
     @admin.action(description='Make a new key for a PC program or script (an old key stops working)', permissions=['change'])
     def make_new_key(self, request, queryset):
         for device in queryset:
-            device.api_key = BiometricDevice.generate_api_key()
-            device.save(update_fields=['api_key', 'updated_at'])
+            key = issue_key(device, request.user)
             self.log_change(request, device, 'Made a new key.')
-        self.message_user(request, 'Open the reader and copy its new key under "Authentication".', messages.SUCCESS)
+            self.message_user(
+                request, format_html(
+                    'The new key of {} is <code>{}</code>. Copy it now: it is not stored and will not be shown again.',
+                    device.name, key,
+                ), messages.WARNING,
+            )
+
+    @admin.display(description='Keys')
+    def keys(self, device):
+        lines = [(f'{c.hint}…', c.state, c.last_used_at or 'never') for c in device.credentials.all()]
+        if not lines:
+            return 'none'
+        return format_html_join('', '<div>{}: {}, last used: {}</div>', lines)
 
 
 @admin.register(DeviceCommand)

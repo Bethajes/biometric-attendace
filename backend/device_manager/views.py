@@ -1,10 +1,7 @@
 import json
 import logging
 
-from datetime import timedelta
-
 from django.contrib import messages
-from django.db.models import Max, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
@@ -23,7 +20,11 @@ from attendance.models import (
 )
 from attendance.views import EnterpriseContextMixin, EnterpriseListMixin
 
+from organizations.access import limit, organizations_for_scan, organizations_of_device, visible
+
 from .device_api import device_or_role
+from .services.credentials import has_key
+from .services.enrollment import EnrollmentRefused, fail_enrollment, start_enrollment, who_has
 from .services.hardware_service import get_hardware_service
 
 logger = logging.getLogger('device_manager.views')
@@ -40,20 +41,20 @@ class DeviceDashboardView(EnterpriseContextMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        devices = BiometricDevice.objects.all()
+        devices = visible(self.request, BiometricDevice)
         ctx.update({
             'devices': devices,
             'device_count': devices.count(),
             'online_count': devices.filter(status=BiometricDevice.Status.ONLINE).count(),
-            'active_enrollments': EnrollmentRequest.objects.filter(
+            'active_enrollments': visible(self.request, EnrollmentRequest).filter(
                 status__in=[EnrollmentRequest.Status.PENDING,
                             EnrollmentRequest.Status.DISPATCHED,
                             EnrollmentRequest.Status.IN_PROGRESS],
             ).select_related('employee', 'device'),
-            'recent_events': DeviceEvent.objects.select_related(
+            'recent_events': visible(self.request, DeviceEvent).select_related(
                 'device', 'employee',
             ).order_by('-created_at')[:25],
-            'pending_commands': DeviceCommand.objects.filter(
+            'pending_commands': visible(self.request, DeviceCommand).filter(
                 status__in=[DeviceCommand.Status.QUEUED, DeviceCommand.Status.SENT],
             ).select_related('device', 'employee'),
         })
@@ -117,30 +118,30 @@ class EnrollmentPanelView(EnterpriseContextMixin, TemplateView):
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
-        active_device = BiometricDevice.objects.filter(
+        active_device = visible(self.request, BiometricDevice).filter(
             is_active=True,
         ).exclude(status=BiometricDevice.Status.OFFLINE).first()
 
-        enrolled_ids = EnrollmentRequest.objects.filter(
+        enrolled_ids = visible(self.request, EnrollmentRequest).filter(
             status__in=[EnrollmentRequest.Status.PENDING,
                         EnrollmentRequest.Status.DISPATCHED,
                         EnrollmentRequest.Status.IN_PROGRESS],
         ).values_list('employee_id', flat=True)
 
-        employees = Employee.objects.filter(
+        employees = visible(self.request, Employee).filter(
             employment_status=Employee.EmploymentStatus.ACTIVE,
         ).exclude(id__in=enrolled_ids).order_by('first_name')
 
         ctx.update({
             'active_device': active_device,
-            'devices': BiometricDevice.objects.filter(is_active=True),
+            'devices': visible(self.request, BiometricDevice).filter(is_active=True),
             'employees': employees,
-            'active_enrollments': EnrollmentRequest.objects.filter(
+            'active_enrollments': visible(self.request, EnrollmentRequest).filter(
                 status__in=[EnrollmentRequest.Status.PENDING,
                             EnrollmentRequest.Status.DISPATCHED,
                             EnrollmentRequest.Status.IN_PROGRESS],
             ).select_related('employee', 'device').order_by('requested_at'),
-            'recent_completions': EnrollmentRequest.objects.filter(
+            'recent_completions': visible(self.request, EnrollmentRequest).filter(
                 status=EnrollmentRequest.Status.COMPLETED,
             ).select_related('employee').order_by('-completed_at')[:10],
         })
@@ -183,7 +184,7 @@ class DeviceLogsView(EnterpriseListMixin):
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
         ctx['event_types'] = DeviceEvent.EventType.choices
-        ctx['all_devices'] = BiometricDevice.objects.all()
+        ctx['all_devices'] = visible(self.request, BiometricDevice)
         return ctx
 
 
@@ -194,7 +195,7 @@ class DeviceLogsView(EnterpriseListMixin):
 @require_POST
 @json_for(HR_TEAM)
 def api_connect_device(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     svc = get_hardware_service()
     ok = svc.connect_device(device)
     return JsonResponse({
@@ -206,7 +207,7 @@ def api_connect_device(request, device_id):
 @require_POST
 @json_for(HR_TEAM)
 def api_disconnect_device(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     svc = get_hardware_service()
     svc.disconnect_device(device)
     return JsonResponse({'status': 'disconnected'})
@@ -227,22 +228,14 @@ def api_start_enrollment(request):
         return JsonResponse({'error': 'device_id and employee_id required'}, status=400)
 
     try:
-        device = get_object_or_404(BiometricDevice, pk=device_id)
-        employee = get_object_or_404(Employee, pk=employee_id)
+        device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
+        employee = get_object_or_404(visible(request, Employee), pk=employee_id)
     except Exception:
         return JsonResponse({'error': 'Device or employee not found'}, status=404)
 
-    if employee.fingerprint_id:
-        fingerprint_id = employee.fingerprint_id
-    else:
-        max_id = Employee.objects.aggregate(m=Max('fingerprint_id')).get('m') or 0
-        fingerprint_id = max_id + 1
-        employee.fingerprint_id = fingerprint_id
-        employee.save(update_fields=['fingerprint_id'])
-
     # If device is stuck BUSY with no real pending commands, reset it.
     if device.status == BiometricDevice.Status.BUSY:
-        has_pending = DeviceCommand.objects.filter(
+        has_pending = visible(request, DeviceCommand).filter(
             device=device,
             status__in=[DeviceCommand.Status.QUEUED, DeviceCommand.Status.SENT],
         ).exists()
@@ -250,55 +243,20 @@ def api_start_enrollment(request):
             device.status = BiometricDevice.Status.ONLINE
             device.save(update_fields=['status'])
 
-    # Cloud devices (paired, with api_key) — queue enrollment for Device Client
-    is_cloud = bool(device.api_key and device.organization_id)
+    try:
+        enrollment, created = start_enrollment(employee, device, request.user)
+    except EnrollmentRefused as error:
+        return JsonResponse({'status': 'error', 'error': str(error), 'message': str(error)}, status=409)
+    if not created:
+        return JsonResponse({
+            'status': 'error',
+            'message': f'Active enrollment already exists (#{enrollment.id})',
+        })
+    fingerprint_id = enrollment.fingerprint_id
 
-    if is_cloud:
-        stale_cutoff = timezone.now() - timedelta(minutes=5)
-        EnrollmentRequest.objects.filter(
-            employee=employee,
-            status__in=[EnrollmentRequest.Status.PENDING,
-                        EnrollmentRequest.Status.DISPATCHED,
-                        EnrollmentRequest.Status.IN_PROGRESS],
-            requested_at__lt=stale_cutoff,
-        ).update(
-            status=EnrollmentRequest.Status.FAILED,
-            error_message='Auto-cancelled: stale enrollment timeout',
-            completed_at=timezone.now(),
-        )
-
-        existing = EnrollmentRequest.objects.filter(
-            employee=employee,
-            status__in=[EnrollmentRequest.Status.PENDING,
-                        EnrollmentRequest.Status.DISPATCHED,
-                        EnrollmentRequest.Status.IN_PROGRESS],
-        ).first()
-        if existing:
-            return JsonResponse({
-                'status': 'error',
-                'message': f'Active enrollment already exists (#{existing.id})',
-            })
-
-        enrollment = EnrollmentRequest.objects.create(
-            employee=employee,
-            fingerprint_id=fingerprint_id,
-            device=device,
-        )
-
-        cmd = DeviceCommand.objects.create(
-            device=device,
-            employee=employee,
-            enrollment_request=enrollment,
-            command=DeviceCommand.Command.ENROLL,
-            payload={'fingerprint_id': fingerprint_id},
-            raw_command=f'ENROLL:{fingerprint_id}',
-            status=DeviceCommand.Status.QUEUED,
-        )
-
-        enrollment.status = EnrollmentRequest.Status.DISPATCHED
-        enrollment.dispatched_at = timezone.now()
-        enrollment.save(update_fields=['status', 'dispatched_at'])
-
+    # A reader on a PC, whose program has a key: the program fetches the request
+    # from /enrollment/next/ or with its next sign of life.
+    if device.organization_id and has_key(device):
         DeviceEvent.objects.create(
             device=device,
             event_type=DeviceEvent.EventType.ENROLL_PROGRESS,
@@ -310,17 +268,17 @@ def api_start_enrollment(request):
 
         return JsonResponse({
             'status': 'ok',
-            'message': f'Enrollment queued. Device Client will pick it up on next poll.',
-            'command_id': cmd.id,
+            'message': 'Enrollment queued. Device Client will pick it up on next poll.',
             'enrollment_id': enrollment.id,
         })
 
     # Local serial devices — use hardware service
     try:
         svc = get_hardware_service()
-        result = svc.start_enrollment(device, employee, fingerprint_id)
+        result = svc.dispatch_enrollment(enrollment)
     except Exception as exc:
-        logger.exception('start_enrollment failed')
+        logger.exception('dispatch_enrollment failed')
+        fail_enrollment(enrollment, 'The command could not be sent')
         return JsonResponse({'error': str(exc)}, status=500)
 
     return JsonResponse({
@@ -345,8 +303,9 @@ def api_delete_fingerprint(request):
     if not device_id or not fingerprint_id:
         return JsonResponse({'error': 'device_id and fingerprint_id required'}, status=400)
 
-    device = get_object_or_404(BiometricDevice, pk=device_id)
-    employee = Employee.objects.filter(fingerprint_id=fingerprint_id).first()
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
+    people = who_has(int(fingerprint_id), device, organizations_for_scan(request, device))
+    employee = people[0] if len(people) == 1 else None
 
     svc = get_hardware_service()
     result = svc.delete_fingerprint(device, int(fingerprint_id), employee)
@@ -361,7 +320,7 @@ def api_delete_fingerprint(request):
 @require_POST
 @json_for(HR_TEAM)
 def api_restart_device(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     svc = get_hardware_service()
     result = svc.restart_device(device)
     return JsonResponse({
@@ -373,7 +332,7 @@ def api_restart_device(request, device_id):
 @require_POST
 @json_for(HR_TEAM)
 def api_request_status(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     svc = get_hardware_service()
     result = svc.request_status(device)
     return JsonResponse({
@@ -385,7 +344,7 @@ def api_request_status(request, device_id):
 @require_POST
 @json_for(HR_TEAM)
 def api_return_to_attendance(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     svc = get_hardware_service()
     result = svc.return_to_attendance(device)
     return JsonResponse({
@@ -397,7 +356,7 @@ def api_return_to_attendance(request, device_id):
 @require_GET
 @json_for(HR_TEAM)
 def api_device_status(request, device_id):
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    device = get_object_or_404(visible(request, BiometricDevice), pk=device_id)
     return JsonResponse({
         'device_id': device.device_id,
         'name': device.name,
@@ -414,7 +373,7 @@ def api_device_status(request, device_id):
 @json_for(HR_TEAM)
 def api_enrollment_progress(request, enrollment_id):
     enrollment = get_object_or_404(
-        EnrollmentRequest.objects.select_related('employee', 'device'),
+        visible(request, EnrollmentRequest).select_related('employee', 'device'),
         pk=enrollment_id,
     )
     return JsonResponse({
@@ -434,7 +393,7 @@ def api_enrollment_progress(request, enrollment_id):
 @json_for(HR_TEAM)
 def api_recent_events(request):
     limit = min(int(request.GET.get('limit', 20)), 100)
-    events = DeviceEvent.objects.select_related(
+    events = visible(request, DeviceEvent).select_related(
         'device', 'employee',
     ).order_by('-created_at')[:limit]
     return JsonResponse({
@@ -456,7 +415,7 @@ def api_recent_events(request):
 @require_GET
 @json_for(HR_TEAM)
 def api_enrollment_list(request):
-    enrollments = EnrollmentRequest.objects.filter(
+    enrollments = visible(request, EnrollmentRequest).filter(
         status__in=[EnrollmentRequest.Status.PENDING,
                     EnrollmentRequest.Status.DISPATCHED,
                     EnrollmentRequest.Status.IN_PROGRESS,
@@ -485,7 +444,12 @@ def api_enrollment_list(request):
 @device_or_role(HR_TEAM)
 def api_process_arduino_message(request, device_id):
     """Endpoint for the bridge to push Arduino messages into Django."""
-    device = get_object_or_404(BiometricDevice, pk=device_id)
+    if request.device:
+        # A key from another organization must not find out which readers exist.
+        readers = limit(BiometricDevice, organizations_of_device(request.device))
+    else:
+        readers = visible(request, BiometricDevice)
+    device = get_object_or_404(readers, pk=device_id)
     if request.device and request.device.pk != device.pk:
         return JsonResponse({'error': 'This key belongs to another device'}, status=403)
     try:
@@ -498,5 +462,5 @@ def api_process_arduino_message(request, device_id):
         return JsonResponse({'error': 'message field required'}, status=400)
 
     svc = get_hardware_service()
-    svc.process_message(device, raw)
+    svc.process_message(device, raw, organizations_for_scan(request, device))
     return JsonResponse({'status': 'processed'})

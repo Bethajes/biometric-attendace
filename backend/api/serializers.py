@@ -37,13 +37,15 @@ from payroll.models import (
     SalaryProfile,
 )
 
+from .organization_serializer import OrganizationModelSerializer
+
 
 class SignInSerializer(serializers.Serializer):
     username = serializers.CharField(max_length=150)
     password = serializers.CharField(max_length=4096, trim_whitespace=False)
 
 
-class DepartmentSerializer(serializers.ModelSerializer):
+class DepartmentSerializer(OrganizationModelSerializer):
     employee_count = serializers.IntegerField(read_only=True, default=0)
     company_name = serializers.CharField(source='company.name', read_only=True, default='')
 
@@ -53,13 +55,13 @@ class DepartmentSerializer(serializers.ModelSerializer):
         read_only_fields = ['company_name']
 
 
-class CompanySerializer(serializers.ModelSerializer):
+class CompanySerializer(OrganizationModelSerializer):
     class Meta:
         model = Company
         fields = ['id', 'name', 'slug', 'default_timezone', 'default_currency']
 
 
-class EmployeeListSerializer(serializers.ModelSerializer):
+class EmployeeListSerializer(OrganizationModelSerializer):
     full_name = serializers.CharField(read_only=True)
     department_name = serializers.CharField(source='department.name', read_only=True, default='')
     schedule_name = serializers.CharField(source='schedule.name', read_only=True, default='')
@@ -79,12 +81,14 @@ class EmployeeListSerializer(serializers.ModelSerializer):
         return bool(obj.fingerprint_id)
 
 
-class EmployeeDetailSerializer(serializers.ModelSerializer):
+class EmployeeDetailSerializer(OrganizationModelSerializer):
     full_name = serializers.CharField(read_only=True)
     department_name = serializers.CharField(source='department.name', read_only=True, default='')
     team_name = serializers.CharField(source='team.name', read_only=True, default='')
     manager_name = serializers.SerializerMethodField()
     fingerprint_enrolled = serializers.SerializerMethodField()
+
+    unique_in_organization = ('organization_id',)
 
     class Meta:
         model = Employee
@@ -121,7 +125,7 @@ class EmployeeDetailSerializer(serializers.ModelSerializer):
         return value
 
 
-class ScheduleSerializer(serializers.ModelSerializer):
+class ScheduleSerializer(OrganizationModelSerializer):
     """HR-managed weekly work pattern (Schedule model).
 
     working_days uses Python weekday numbers: 0=Mon .. 6=Sun, stored as a
@@ -185,8 +189,10 @@ class ScheduleSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class ShiftSerializer(serializers.ModelSerializer):
+class ShiftSerializer(OrganizationModelSerializer):
     planned_minutes = serializers.IntegerField(read_only=True)
+
+    unique_in_organization = ('name',)
 
     class Meta:
         model = Shift
@@ -199,7 +205,7 @@ class ShiftSerializer(serializers.ModelSerializer):
         ]
 
 
-class EmployeeScheduleSerializer(serializers.ModelSerializer):
+class EmployeeScheduleSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     department_name = serializers.CharField(source='department.name', read_only=True, default='')
@@ -217,7 +223,7 @@ class EmployeeScheduleSerializer(serializers.ModelSerializer):
         ]
 
 
-class BiometricDeviceSerializer(serializers.ModelSerializer):
+class BiometricDeviceSerializer(OrganizationModelSerializer):
     organization_name = serializers.CharField(source='organization.name', read_only=True, default='')
     connection_state = serializers.SerializerMethodField()
 
@@ -239,7 +245,7 @@ class BiometricDeviceSerializer(serializers.ModelSerializer):
         return obj.cloud_device_status
 
 
-class AttendanceLogSerializer(serializers.ModelSerializer):
+class AttendanceLogSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     department_name = serializers.CharField(source='employee.department.name', read_only=True, default='')
 
@@ -252,7 +258,7 @@ class AttendanceLogSerializer(serializers.ModelSerializer):
         ]
 
 
-class AttendanceRecordSerializer(serializers.ModelSerializer):
+class AttendanceRecordSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     department_name = serializers.CharField(source='employee.department.name', read_only=True, default='')
@@ -270,7 +276,7 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
         ]
 
 
-class BiometricScanEventSerializer(serializers.ModelSerializer):
+class BiometricScanEventSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True, default='')
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True, default='')
     device_uid = serializers.CharField(source='device.device_id', read_only=True, default='')
@@ -286,7 +292,7 @@ class BiometricScanEventSerializer(serializers.ModelSerializer):
         ]
 
 
-class EnrollmentRequestSerializer(serializers.ModelSerializer):
+class EnrollmentRequestSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     device_name = serializers.CharField(source='device.name', read_only=True, default='')
@@ -301,7 +307,7 @@ class EnrollmentRequestSerializer(serializers.ModelSerializer):
         ]
 
 
-class PayrollPeriodSerializer(serializers.ModelSerializer):
+class PayrollPeriodSerializer(OrganizationModelSerializer):
     company_name = serializers.CharField(source='company.name', read_only=True, default='')
 
     class Meta:
@@ -312,7 +318,7 @@ class PayrollPeriodSerializer(serializers.ModelSerializer):
         ]
 
 
-class PayrollSummarySerializer(serializers.ModelSerializer):
+class PayrollSummarySerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     period_name = serializers.CharField(source='period.name', read_only=True)
@@ -336,7 +342,7 @@ class PayrollSummarySerializer(serializers.ModelSerializer):
 # Salary profiles
 # ---------------------------------------------------------------------------
 
-class SalaryProfileListSerializer(serializers.ModelSerializer):
+class SalaryProfileListSerializer(OrganizationModelSerializer):
     """Read-only list view with backend-computed rates.
 
     The source value is whichever field matches payment_type; every other
@@ -410,7 +416,7 @@ def compute_salary_breakdown(profile):
     }
 
 
-class SalaryProfileWriteSerializer(serializers.ModelSerializer):
+class SalaryProfileWriteSerializer(OrganizationModelSerializer):
     """Create/update payload for salary profiles.
 
     HR supplies ONE source value (monthly OR daily OR hourly via payment_type)
@@ -491,7 +497,7 @@ class SalaryProfileWriteSerializer(serializers.ModelSerializer):
 # Holidays / leave / overtime / notifications / payslips
 # ---------------------------------------------------------------------------
 
-class HolidaySerializer(serializers.ModelSerializer):
+class HolidaySerializer(OrganizationModelSerializer):
     department_name = serializers.CharField(source='department.name', read_only=True, default='')
 
     class Meta:
@@ -502,7 +508,7 @@ class HolidaySerializer(serializers.ModelSerializer):
         ]
 
 
-class LeaveRequestSerializer(serializers.ModelSerializer):
+class LeaveRequestSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     approved_by_name = serializers.CharField(
@@ -520,7 +526,7 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
         read_only_fields = ['status', 'approved_by', 'approved_at', 'rejection_reason']
 
 
-class OvertimeRequestSerializer(serializers.ModelSerializer):
+class OvertimeRequestSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
     employee_code = serializers.CharField(source='employee.organization_id', read_only=True)
     approved_by_name = serializers.CharField(
@@ -537,7 +543,7 @@ class OvertimeRequestSerializer(serializers.ModelSerializer):
         read_only_fields = ['status', 'approved_minutes', 'approved_by']
 
 
-class NotificationSerializer(serializers.ModelSerializer):
+class NotificationSerializer(OrganizationModelSerializer):
     class Meta:
         model = Notification
         fields = [
@@ -546,7 +552,7 @@ class NotificationSerializer(serializers.ModelSerializer):
         ]
 
 
-class PayslipListSerializer(serializers.ModelSerializer):
+class PayslipListSerializer(OrganizationModelSerializer):
     period_name = serializers.CharField(source='payroll.period.name', read_only=True)
     gross_salary = serializers.SerializerMethodField()
     net_salary = serializers.SerializerMethodField()
@@ -570,7 +576,7 @@ class PayslipListSerializer(serializers.ModelSerializer):
         return obj.snapshot_json.get('currency') or 'ETB'
 
 
-class BonusWriteSerializer(serializers.ModelSerializer):
+class BonusWriteSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
 
     class Meta:
@@ -582,7 +588,7 @@ class BonusWriteSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'employee_name', 'created_at']
 
 
-class DeductionWriteSerializer(serializers.ModelSerializer):
+class DeductionWriteSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
 
     class Meta:
@@ -594,7 +600,7 @@ class DeductionWriteSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'employee_name', 'created_at']
 
 
-class AllowanceWriteSerializer(serializers.ModelSerializer):
+class AllowanceWriteSerializer(OrganizationModelSerializer):
     employee_name = serializers.CharField(source='employee.full_name', read_only=True)
 
     class Meta:

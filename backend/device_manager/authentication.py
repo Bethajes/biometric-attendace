@@ -11,6 +11,8 @@ from rest_framework.exceptions import AuthenticationFailed
 
 from attendance.models import BiometricDevice
 
+from .services.credentials import device_for_key
+
 logger = logging.getLogger('device_manager.auth')
 
 
@@ -40,9 +42,8 @@ class DeviceTokenAuthentication(BaseAuthentication):
         if not token:
             return None
 
-        try:
-            device = BiometricDevice.objects.select_related('organization').get(api_key=token)
-        except BiometricDevice.DoesNotExist:
+        device = device_for_key(token)
+        if device is None:
             raise AuthenticationFailed('Invalid device credentials.')
 
         if device.status == BiometricDevice.Status.DISABLED:

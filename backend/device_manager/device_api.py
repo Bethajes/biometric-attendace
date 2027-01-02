@@ -7,22 +7,27 @@ They are authenticated using device API keys (Bearer token).
 import functools
 import json
 import logging
-from datetime import timedelta
 
-from django.db import models, transaction
+from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from api.permissions import csrf_failure, refuse_json
-from attendance.models import (
-    AttendanceLog,
-    BiometricDevice,
-    DeviceCommand,
-    DeviceEvent,
-    Employee,
-    EnrollmentRequest,
+from attendance.models import BiometricDevice, DeviceCommand, DeviceEvent, EnrollmentRequest
+from attendance.services.ingestion import ingest_scan
+from attendance.services.scan_messages import ScanDetailsError, scan_answer, scan_details, scan_refusal
+from organizations.access import organizations_of_device
+
+from .services.credentials import device_for_key, issue_key
+from .services.enrollment import (
+    EnrollmentRefused,
+    complete_enrollment,
+    fail_enrollment,
+    next_request,
+    requests_for,
+    take_next_request,
 )
 
 logger = logging.getLogger('device_manager.device_api')
@@ -48,9 +53,8 @@ def require_device_auth(view_func):
         if not token:
             return JsonResponse({'error': 'Empty token'}, status=401)
 
-        try:
-            device = BiometricDevice.objects.select_related('organization').get(api_key=token)
-        except BiometricDevice.DoesNotExist:
+        device = device_for_key(token)
+        if device is None:
             return JsonResponse({'error': 'Invalid device credentials'}, status=401)
 
         if device.status == BiometricDevice.Status.DISABLED:
@@ -148,13 +152,13 @@ def api_device_pair(request):
     client_version = data.get('client_version', 'unknown')
 
     with transaction.atomic():
-        device.api_key = BiometricDevice.generate_api_key()
+        api_key = issue_key(device)
         device.client_version = client_version
         device.pairing_code_used = True
         device.status = BiometricDevice.Status.OFFLINE
         device.last_seen_at = timezone.now()
         device.save(update_fields=[
-            'api_key', 'client_version', 'pairing_code_used',
+            'client_version', 'pairing_code_used',
             'status', 'last_seen_at',
         ])
 
@@ -172,7 +176,7 @@ def api_device_pair(request):
         'device_id': device.device_id,
         'device_name': device.name,
         'organization': device.organization.name,
-        'api_key': device.api_key,
+        'api_key': api_key,
     })
 
 
@@ -236,12 +240,7 @@ def api_device_heartbeat(request):
             'raw_command': cmd.raw_command,
         })
 
-    # Poll for pending enrollments — either unassigned, or assigned to this device
-    pending_enrollment = EnrollmentRequest.objects.filter(
-        status=EnrollmentRequest.Status.PENDING,
-    ).filter(
-        models.Q(device__isnull=True) | models.Q(device=device),
-    ).order_by('requested_at').first()
+    pending_enrollment = next_request(device)
 
     enrollment_payload = None
     if pending_enrollment:
@@ -277,152 +276,29 @@ def api_device_attendance(request):
         "event_id": "unique-client-event-id"
     }
 
-    The backend determines the employee from the fingerprint_id within the
-    device's organization scope. Never trust employee_id from client.
+    Optional: "timestamp" (when the finger was read, ISO 8601 with offset),
+    "sequence_number" and "clock_reliable".
+
+    The server finds the employee from the slot, within the organization of the
+    reader. It never believes an employee id that a reader sends.
     """
     device = request.device
 
     try:
         data = json.loads(request.body)
+        scan = scan_details(data)
+    except ScanDetailsError as error:
+        return JsonResponse({'error': str(error)}, status=400)
     except (json.JSONDecodeError, ValueError):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
-    fingerprint_id = data.get('fingerprint_id')
-    event_id = data.get('event_id')
-
-    if fingerprint_id is None:
-        return JsonResponse({'error': 'fingerprint_id is required'}, status=400)
-
-    # Idempotency: check if this event was already processed
-    if event_id:
-        existing = DeviceEvent.objects.filter(
-            device=device,
-            event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-            payload__event_id=event_id,
-        ).exists()
-        if existing:
-            return JsonResponse({'status': 'duplicate', 'message': 'Event already processed'})
-
-    # Resolve employee within device's organization
-    try:
-        employee = Employee.objects.select_related('department').get(
-            fingerprint_id=fingerprint_id,
-        )
-    except Employee.DoesNotExist:
-        logger.warning(
-            'Unknown fingerprint %s from device %s (org=%s)',
-            fingerprint_id, device.device_id, device.organization_id,
-        )
-        DeviceEvent.objects.create(
-            device=device,
-            event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-            message=f'Unknown fingerprint_id={fingerprint_id}',
-            fingerprint_id=fingerprint_id,
-            payload={'event_id': event_id} if event_id else {},
-        )
-        return JsonResponse({
-            'error': 'Fingerprint not registered',
-            'fingerprint_id': fingerprint_id,
-        }, status=404)
-
-    # Organization isolation: ensure employee belongs to device's organization
-    # The employee model doesn't have a direct FK to Company, but the fingerprint
-    # must be globally unique. We trust that the device's org matches through
-    # the enrollment process.
-
-    # Duplicate scan prevention
-    from attendance.services.attendance_engine import AttendanceEngine
-    engine = AttendanceEngine()
-    allowed, cooldown_msg = engine.is_scan_allowed(employee)
-    if not allowed:
-        return JsonResponse({'error': cooldown_msg, 'status': 'cooldown'}, status=429)
-
-    today = timezone.localdate()
-    last_scan = (
-        AttendanceLog.objects
-        .filter(employee=employee, timestamp__date=today)
-        .order_by('-timestamp')
-        .first()
+    result = ingest_scan(
+        device=device, organizations=organizations_of_device(device), payload=data, source='PC client', **scan,
     )
-    scan_type = 'OUT' if last_scan and last_scan.scan_type == 'IN' else 'IN'
-
-    log_entry = AttendanceLog.objects.create(
-        employee=employee,
-        scan_type=scan_type,
-        biometric_method=AttendanceLog.BiometricMethod.FINGERPRINT,
-        verification_status=AttendanceLog.VerificationStatus.VERIFIED,
-        fingerprint_id=fingerprint_id,
-        device=device,
-        source=AttendanceLog.ScanSource.BIOMETRIC,
-    )
-
-    record = engine.calculate_employee_day(employee, today)
-
-    # Broadcast to dashboard live activity WebSocket group
-    try:
-        from channels.layers import get_channel_layer
-        from asgiref.sync import async_to_sync
-        channel_layer = get_channel_layer()
-        if channel_layer:
-            async_to_sync(channel_layer.group_send)(
-                'dashboard_live_activity',
-                {
-                    'type': 'dashboard.attendance.event',
-                    'device_id': device.device_id,
-                    'device_name': device.name,
-                    'fingerprint_id': fingerprint_id,
-                    'employee_id': employee.id,
-                    'employee_name': employee.full_name,
-                    'organization_id': employee.organization_id or '',
-                    'department': employee.department.name if employee.department else 'Unassigned',
-                    'job_title': employee.job_title or '',
-                    'scan_type': scan_type,
-                    'status': record.status,
-                    'message': f'{scan_type} for {employee.full_name}',
-                    'timestamp': log_entry.timestamp.isoformat(),
-                },
-            )
-    except Exception:
-        logger.exception('Failed to broadcast dashboard live activity')
-
-    # Log the device event
-    DeviceEvent.objects.create(
-        device=device,
-        employee=employee,
-        event_type=DeviceEvent.EventType.ATTENDANCE_EVENT,
-        message=f'{scan_type} for {employee.full_name} ({employee.organization_id}) '
-                f'status={record.status}',
-        fingerprint_id=fingerprint_id,
-        payload={
-            'event_id': event_id,
-            'scan_type': scan_type,
-            'status': record.status,
-        } if event_id else {
-            'scan_type': scan_type,
-            'status': record.status,
-        },
-    )
-
-    logger.info(
-        'Attendance: %s %s fp=%s device=%s status=%s',
-        employee.full_name, scan_type, fingerprint_id,
-        device.device_id, record.status,
-    )
-
-    return JsonResponse({
-        'status': 'success',
-        'message': f"{'Goodbye' if scan_type == 'OUT' else 'Welcome'}, {employee.first_name}!",
-        'employee': {
-            'id': employee.id,
-            'name': employee.full_name,
-            'organization_id': employee.organization_id,
-            'department': employee.department.name if employee.department else 'N/A',
-            'job_title': employee.job_title,
-        },
-        'scan_type': scan_type,
-        'attendance_status': record.status,
-        'timestamp': log_entry.timestamp.isoformat(),
-    }, status=201)
+    refusal = scan_refusal(result)
+    if refusal:
+        return JsonResponse(refusal[0], status=refusal[1])
+    return JsonResponse(scan_answer(result), status=201)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -535,24 +411,9 @@ def api_device_enrollment_next(request):
     """
     device = request.device
 
-    with transaction.atomic():
-        enrollment = (
-            EnrollmentRequest.objects.select_related('employee')
-            .filter(
-                status=EnrollmentRequest.Status.PENDING,
-            ).filter(
-                models.Q(device__isnull=True) | models.Q(device=device),
-            )
-            .order_by('requested_at')
-            .first()
-        )
-        if not enrollment:
-            return JsonResponse({'status': 'idle'})
-
-        enrollment.status = EnrollmentRequest.Status.DISPATCHED
-        enrollment.dispatched_at = timezone.now()
-        enrollment.device = device
-        enrollment.save(update_fields=['status', 'dispatched_at', 'device'])
+    enrollment = take_next_request(device)
+    if not enrollment:
+        return JsonResponse({'status': 'idle'})
 
     return JsonResponse({
         'status': 'ok',
@@ -566,6 +427,19 @@ def api_device_enrollment_next(request):
     })
 
 
+def requests_of(device, enrollment_id):
+    """One enrollment request that this reader may touch, or the refusal."""
+    enrollment = requests_for(device).filter(pk=enrollment_id).first()
+    if enrollment:
+        return enrollment
+    other = EnrollmentRequest.objects.filter(
+        pk=enrollment_id, device__organization=device.organization_id,
+    ).exists()
+    if other:
+        return JsonResponse({'error': 'Not your enrollment'}, status=403)
+    return JsonResponse({'error': 'Enrollment not found'}, status=404)
+
+
 @csrf_exempt
 @require_POST
 @require_device_auth
@@ -576,22 +450,13 @@ def api_device_enrollment_complete(request, enrollment_id):
     """
     device = request.device
 
+    enrollment = requests_of(device, enrollment_id)
+    if isinstance(enrollment, JsonResponse):
+        return enrollment
     try:
-        enrollment = EnrollmentRequest.objects.select_related('employee', 'device').get(
-            pk=enrollment_id,
-        )
-    except EnrollmentRequest.DoesNotExist:
-        return JsonResponse({'error': 'Enrollment not found'}, status=404)
-
-    if enrollment.device and enrollment.device.pk != device.pk:
-        return JsonResponse({'error': 'Not your enrollment'}, status=403)
-
-    enrollment.employee.fingerprint_id = enrollment.fingerprint_id
-    enrollment.employee.save(update_fields=['fingerprint_id'])
-    enrollment.status = EnrollmentRequest.Status.COMPLETED
-    enrollment.completed_at = timezone.now()
-    enrollment.error_message = ''
-    enrollment.save(update_fields=['status', 'completed_at', 'error_message'])
+        enrollment = complete_enrollment(enrollment, device)
+    except EnrollmentRefused as error:
+        return JsonResponse({'error': str(error)}, status=409)
 
     DeviceEvent.objects.create(
         device=device,
@@ -616,23 +481,16 @@ def api_device_enrollment_fail(request, enrollment_id):
     """
     device = request.device
 
-    try:
-        enrollment = EnrollmentRequest.objects.get(pk=enrollment_id)
-    except EnrollmentRequest.DoesNotExist:
-        return JsonResponse({'error': 'Enrollment not found'}, status=404)
-
-    if enrollment.device and enrollment.device.pk != device.pk:
-        return JsonResponse({'error': 'Not your enrollment'}, status=403)
+    enrollment = requests_of(device, enrollment_id)
+    if isinstance(enrollment, JsonResponse):
+        return enrollment
 
     try:
         payload = json.loads(request.body or '{}')
     except json.JSONDecodeError:
         payload = {}
 
-    enrollment.status = EnrollmentRequest.Status.FAILED
-    enrollment.error_message = payload.get('message', 'Enrollment failed')
-    enrollment.completed_at = timezone.now()
-    enrollment.save(update_fields=['status', 'error_message', 'completed_at'])
+    enrollment = fail_enrollment(enrollment, payload.get('message', 'Enrollment failed'))
 
     DeviceEvent.objects.create(
         device=device,

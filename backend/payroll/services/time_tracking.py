@@ -116,7 +116,8 @@ class TimeTrackingEngine:
         holidays = {
             h.date: h
             for h in Holiday.objects.filter(date__gte=start_date, date__lte=end_date)
-            if h.department_id is None or h.department_id == employee.department_id
+            if h.company_id in (None, employee.company_id)
+            and (h.department_id is None or h.department_id == employee.department_id)
         }
         leaves = list(
             LeaveRequest.objects.filter(

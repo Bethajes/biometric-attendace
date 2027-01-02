@@ -2,16 +2,18 @@
 
 A signed-in person has exactly one role:
 
-    1. superuser or staff                   → admin
-    2. in an "HR..." / "Human resource..." group → hr
-    3. in a "Payroll..." / "Finance..." group    → payroll
-    4. anyone else                          → employee
+    1. superuser                                 → admin
+    2. an active membership (accounts.Membership) → the role that it names
+    3. a membership that was switched off        → none, every address is closed
+    4. no membership: the staff flag → admin, a group "HR..." or "Human
+       resource..." → hr, "Payroll..." or "Finance..." → payroll, else employee
 
-An account without staff status or one of those groups is an "employee". There
-is no link between a user account and an employee record yet, so the server
-cannot tell which records are that person's own. Until that link exists, an
-"employee" sees no personal data at all, only their own session and the
-holiday list.
+The role says what a person may do. Whose records they may do it with is
+decided in ``organizations/access.py``.
+
+A department manager or an employee sees no personal data yet, only their own
+session and the holiday list. Their own pages come with the self-service part;
+the link from an account to an employee record is ``Membership.employee``.
 
 Nothing is open unless it says so. A REST view names the roles with ``allow``,
 a page with ``RoleRequiredMixin`` or ``page_for``, and a JSON endpoint outside
@@ -30,17 +32,22 @@ from django.http import JsonResponse
 from rest_framework.authentication import CSRFCheck
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 
+from accounts.models import Membership
+
 ADMIN = 'admin'
 HR = 'hr'
 PAYROLL = 'payroll'
+DEPARTMENT_MANAGER = 'department_manager'
 EMPLOYEE = 'employee'
+#: The membership of this account was switched off.
+NO_ROLE = 'none'
 
 #: People, schedules, devices, scans, leave and overtime.
 HR_TEAM = frozenset({ADMIN, HR})
 #: Salaries and payroll, plus reading the records that pay is based on.
 PAYROLL_TEAM = frozenset({ADMIN, HR, PAYROLL})
 #: Every account that can sign in.
-SIGNED_IN = frozenset({ADMIN, HR, PAYROLL, EMPLOYEE})
+SIGNED_IN = frozenset({ADMIN, HR, PAYROLL, DEPARTMENT_MANAGER, EMPLOYEE})
 #: The scan simulator.
 ADMIN_ONLY = frozenset({ADMIN})
 
@@ -48,10 +55,25 @@ NOT_SIGNED_IN = 'Authentication required'
 NOT_ALLOWED = 'You do not have permission to do this.'
 
 
+MEMBERSHIP_ROLES = {
+    Membership.Role.PLATFORM_ADMIN: ADMIN,
+    Membership.Role.ORGANIZATION_ADMIN: ADMIN,
+    Membership.Role.HR: HR,
+    Membership.Role.PAYROLL: PAYROLL,
+    Membership.Role.DEPARTMENT_MANAGER: DEPARTMENT_MANAGER,
+    Membership.Role.EMPLOYEE: EMPLOYEE,
+}
+
+
 def resolve_role(user) -> str:
     if not getattr(user, 'is_authenticated', False):
         return 'anonymous'
-    if user.is_superuser or user.is_staff:
+    if user.is_superuser:
+        return ADMIN
+    membership = getattr(user, 'membership', None)
+    if membership:
+        return MEMBERSHIP_ROLES[membership.role] if membership.is_active else NO_ROLE
+    if user.is_staff:
         return ADMIN
     names = list(user.groups.values_list('name', flat=True))
     lowered = {name.lower() for name in names}

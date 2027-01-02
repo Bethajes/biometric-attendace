@@ -229,6 +229,16 @@ class EnrollmentApiTests(TestCase):
         self.assertEqual(response.status_code, 201)
         body = response.json()
         self.assertEqual(body['command'], f"ENROLL:{body['enrollment']['fingerprint_id']}")
+        # Nobody is known by a slot before the reader has stored the finger.
+        self.employee.refresh_from_db()
+        self.assertIsNone(self.employee.fingerprint_id)
+        response = self.client.post(
+            '/devices/api/webserial/enrollment/complete/',
+            data={'device_id': self.device.pk, 'fingerprint_id': body['enrollment']['fingerprint_id'],
+                  'employee_id': self.employee.pk},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200, response.content)
         self.employee.refresh_from_db()
         self.assertEqual(self.employee.fingerprint_id, body['enrollment']['fingerprint_id'])
 
@@ -844,9 +854,7 @@ class WorkPayApiTests(TestCase):
         self.assertGreaterEqual(attendance['worked_minutes'], 7 * 60)
         self.assertEqual(
             attendance['check_in'],
-            AttendanceRecord.objects.get(
-                employee=self.employee, date=self.work_day,
-            ).first_check_in.strftime('%H:%M:%S'),
+            '08:55:00',  # the time in Ethiopia, not in UTC
         )
 
         log = AttendanceLog.objects.order_by('-pk').first()

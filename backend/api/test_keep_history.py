@@ -175,6 +175,7 @@ class DeleteEmployeeTests(KeepHistoryTestCase):
         not_history = {
             'Employee.manager', 'Department.manager', 'Team.lead',
             'Notification.employee', 'DeviceCommand.employee', 'DeviceEvent.employee',
+            'Membership.employee',
         }
         links = {
             f'{link.related_model.__name__}.{link.field.name}'

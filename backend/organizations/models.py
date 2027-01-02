@@ -5,6 +5,8 @@ from django.utils import timezone
 
 
 class Company(models.Model):
+    """An organization: one customer, whose records no other organization sees."""
+
     class Status(models.TextChoices):
         ACTIVE = 'ACTIVE', 'Active'
         SUSPENDED = 'SUSPENDED', 'Suspended'
@@ -20,8 +22,8 @@ class Company(models.Model):
     phone = models.CharField(max_length=30, blank=True)
     address = models.TextField(blank=True)
     logo = models.ImageField(upload_to='company/logos/', blank=True, null=True)
-    default_timezone = models.CharField(max_length=64, default='UTC')
-    default_currency = models.CharField(max_length=3, default='USD')
+    default_timezone = models.CharField(max_length=64, default='Africa/Addis_Ababa')
+    default_currency = models.CharField(max_length=3, default='ETB')
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE, db_index=True)
     max_employees = models.PositiveIntegerField(default=50000)
     is_active = models.BooleanField(default=True)
@@ -30,8 +32,8 @@ class Company(models.Model):
 
     class Meta:
         ordering = ['name']
-        verbose_name = 'Company'
-        verbose_name_plural = 'Companies'
+        verbose_name = 'Organization'
+        verbose_name_plural = 'Organizations'
 
     def __str__(self):
         return self.name
