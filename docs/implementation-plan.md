@@ -272,6 +272,8 @@ The structure of `AttendanceEngine` is sound: it resolves the day, then classifi
 
 **Goal:** a parts list backed by datasheets. It needs no code and can start now.
 
+**Status on 2 January 2027:** written in [hardware selection](hardware-selection.md) and [the sensor's security limits](fingerprint-sensor-security.md). No part has been ordered or tested yet.
+
 - Answer these from manufacturer documents, with links: how many fingerprints the sensor holds, whether templates can be read out of it, how its serial link is protected, and its supply and signal voltages. Then the processor's secure boot and flash encryption, display, clock with battery, storage for scans, power input and optional Ethernet.
 - Compare at least three sensors. Include the AS608 that the current sketch names, as the baseline.
 - Check availability and price for delivery to Ethiopia.

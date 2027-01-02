@@ -20,6 +20,8 @@ Setup steps and the test command are in [docs/deployment.md](docs/deployment.md#
 | [Architecture](docs/architecture.md) | How the application works today |
 | [Database](docs/database.md) | Tables, migrations and what to know before changing them |
 | [Devices](docs/device-architecture.md) | The fingerprint reader, its messages and what works |
+| [Terminal hardware](docs/hardware-selection.md) | The chosen parts for the new terminal, what to order and what to measure |
+| [Fingerprint sensor security](docs/fingerprint-sensor-security.md) | What the chosen sensor does not protect, and what the terminal must do about it |
 | [Deployment](docs/deployment.md) | Local setup, Docker and environment variables |
 | [cPanel deployment](docs/cpanel-deployment.md) | The live site: setup, updates, backups and what to do when something is wrong |
 | [Who may open what](docs/access-control.md) | Roles, sign-in, readers, and the records that cannot be deleted |
